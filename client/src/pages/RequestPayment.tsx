@@ -51,8 +51,11 @@ import { PayoutAccountSelector } from "@/components/payout/PayoutAccountSelector
 import {
   createRequest, getCorridors, getRequests,
   getEligibility, getQuote, resendEmail, lastSuccessfulPayerAmount,
+  checkReceiverKyc, getRequestEarnQuote,
   type Corridor, type PayoutAccountView, type Quote, type MoneyRequestView,
 } from "@/lib/requests";
+import { RequestEarnNotice } from "@/components/receive-money/RequestEarnNotice";
+import type { AmountLockMode, RequestEarnQuote } from "@shared/receiveMoneyStaging";
 import { fromMinorUnits } from "@shared/money";
 import { PromoCodeField, usePromoCode, formatPromoMoney } from "@/features/promo";
 import { useBonusSummary, formatMoney as formatBonusMoney } from "@/features/bonus";
@@ -174,6 +177,8 @@ export default function RequestPayment() {
   const [showSenderList, setShowSenderList] = useState(false);
   const [showPayerDetails, setShowPayerDetails] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
+  const [earnQuote, setEarnQuote] = useState<RequestEarnQuote | null>(null);
+  const [checkingKyc, setCheckingKyc] = useState(false);
   const [isSendingEmail, setIsSendingEmail] = useState(false);
   const [emailSent, setEmailSent] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
@@ -363,6 +368,25 @@ export default function RequestPayment() {
     }, 350);
     return () => { cancelled = true; clearTimeout(t); };
   }, [corridorForSelection?.id, formData.requestAmount, formData.absorbFee]);
+
+  // Live Request & Earn quote from local PromoCode REQUEST_MONEY bonus engine
+  useEffect(() => {
+    let cancelled = false;
+    const amt = parseFloat(formData.requestAmount) || 0;
+    if (!payoutCurrency || amt <= 0) {
+      setEarnQuote(null);
+      return;
+    }
+    const t = setTimeout(async () => {
+      try {
+        const q = await getRequestEarnQuote(payoutCurrency, amt);
+        if (!cancelled) setEarnQuote(q.eligible ? q : null);
+      } catch {
+        if (!cancelled) setEarnQuote(null);
+      }
+    }, 350);
+    return () => { cancelled = true; clearTimeout(t); };
+  }, [payoutCurrency, formData.requestAmount]);
 
   const getExchangeRate = () => {
     if (senderCurrency === payoutCurrency) return 1;
@@ -668,6 +692,8 @@ export default function RequestPayment() {
         purpose: formData.reason as never,
         reference,
         absorbFee: formData.absorbFee,
+        lockMode: (formData.absorbFee ? "send" : "receive") as AmountLockMode,
+        notes: formData.note.trim() || undefined,
         dueDate: formData.dueDate || undefined,
         expiry: expirySelection,
         idempotencyKey: idempotencyKeyRef.current,
@@ -729,7 +755,7 @@ export default function RequestPayment() {
     }
   };
 
-  const handleNext = () => {
+  const handleNext = async () => {
     if (!selectedPayoutAccount || selectedPayoutAccount.verificationStatus !== "verified") {
       toast({
         title: "Active Settlement Bank Account Required",
@@ -757,6 +783,23 @@ export default function RequestPayment() {
         variant: "destructive",
       });
       return;
+    }
+    // Direction R Receiver KYC pre-clear (mirrors Staging ReceiveMoney/CheckReceiverKyc locally)
+    setCheckingKyc(true);
+    try {
+      const kyc = await checkReceiverKyc();
+      if (kyc.kycRequired) {
+        toast({
+          title: "Identity Verification Required",
+          description: kyc.message || "Complete your KYC verification before requesting money.",
+          variant: "destructive",
+        });
+        return;
+      }
+    } catch {
+      // Allow graceful continuation if offline/demo
+    } finally {
+      setCheckingKyc(false);
     }
     if (senderCurrency !== payoutCurrency) {
       setShowFxNoticeModal(true);
@@ -879,12 +922,25 @@ export default function RequestPayment() {
         <div className="text-center">
           <p className="text-xs text-muted-foreground">You pay</p>
           <p className="text-3xl font-extrabold font-display text-primary tabular-nums" data-testid="preview-amount">
-            {senderSymbol}{senderPaysAmount.toFixed(2)}
+            {senderSymbol}{Math.max(0, senderPaysAmount - (earnQuote?.senderReward ?? 0)).toFixed(2)}
           </p>
+          {earnQuote && earnQuote.senderReward > 0 && (
+            <p className="text-xs text-emerald-700 font-medium mt-0.5">
+              <span className="line-through text-muted-foreground mr-1.5">{senderSymbol}{senderPaysAmount.toFixed(2)}</span>
+              Includes {senderSymbol}{earnQuote.senderReward.toFixed(2)} payer discount
+            </p>
+          )}
         </div>
+        {earnQuote?.senderText ? <RequestEarnNotice text={earnQuote.senderText} /> : null}
         <div className="rounded-xl border border-border bg-card p-4 space-y-2 text-sm">
           <div className="flex justify-between gap-4"><span className="text-muted-foreground">Requested amount</span><span className="font-medium tabular-nums whitespace-nowrap">{senderSymbol}{parsedAmount.toFixed(2)}</span></div>
           <div className="flex justify-between gap-4"><span className="text-muted-foreground">Transaction fee (3%)</span><span className="font-medium tabular-nums whitespace-nowrap">{formData.absorbFee ? "Paid by requester" : `+${senderSymbol}${platformFeeAmount.toFixed(2)}`}</span></div>
+          {earnQuote && earnQuote.senderReward > 0 && (
+            <div className="flex justify-between gap-4 text-emerald-700 font-medium">
+              <span>Payer discount</span>
+              <span className="tabular-nums whitespace-nowrap">-{senderSymbol}{earnQuote.senderReward.toFixed(2)}</span>
+            </div>
+          )}
           {senderCurrency !== payoutCurrency && fxFinite && (
             <div className="flex justify-between gap-4"><span className="text-muted-foreground">Exchange rate (indicative)</span><span className="font-medium tabular-nums">{fxRate.toFixed(4)} {payoutCurrency} per {senderCurrency}</span></div>
           )}
@@ -1142,6 +1198,11 @@ export default function RequestPayment() {
                         </div>
                       </div>
 
+                      {/* Live Request & Earn Notice */}
+                      {earnQuote && (earnQuote.requesterText || earnQuote.senderText) ? (
+                        <RequestEarnNotice text={earnQuote.requesterText || earnQuote.senderText} />
+                      ) : null}
+
                       {/* You receive */}
                       <div className="space-y-2">
                         <div className="flex items-center justify-between min-h-[28px]">
@@ -1308,10 +1369,29 @@ export default function RequestPayment() {
                               <span className="tabular-nums whitespace-nowrap">+{payoutSymbol}{promoBonus.toFixed(2)}</span>
                             </div>
                           )}
+                          {earnQuote && earnQuote.requesterReward > 0 && (
+                            <div className="flex justify-between font-medium text-emerald-700" data-testid="breakdown-requester-bonus">
+                              <span>Requester Bonus</span>
+                              <span className="tabular-nums whitespace-nowrap">+{payoutSymbol}{earnQuote.requesterReward.toFixed(2)}</span>
+                            </div>
+                          )}
+                          {earnQuote && earnQuote.senderReward > 0 && (
+                            <div className="flex justify-between font-medium text-blue-700" data-testid="breakdown-payer-discount">
+                              <span>Payer Discount</span>
+                              <span className="tabular-nums whitespace-nowrap">-{senderSymbol}{earnQuote.senderReward.toFixed(2)}</span>
+                            </div>
+                          )}
                           <div className="flex justify-between gap-4">
                             <span className="text-gray-600">Payer Sends</span>
                             <span className="font-medium text-gray-900 tabular-nums whitespace-nowrap" data-testid="breakdown-sender-pays">
-                              {senderSymbol}{senderPaysAmount.toFixed(2)}
+                              {earnQuote && earnQuote.senderReward > 0 ? (
+                                <>
+                                  <span className="line-through text-gray-400 mr-1.5 text-xs">{senderSymbol}{senderPaysAmount.toFixed(2)}</span>
+                                  {senderSymbol}{Math.max(0, senderPaysAmount - earnQuote.senderReward).toFixed(2)}
+                                </>
+                              ) : (
+                                `${senderSymbol}${senderPaysAmount.toFixed(2)}`
+                              )}
                             </span>
                           </div>
                           <div className="flex justify-between gap-4">
@@ -1762,10 +1842,29 @@ export default function RequestPayment() {
                               <span className="tabular-nums whitespace-nowrap">+{payoutSymbol}{promoBonus.toFixed(2)}</span>
                             </div>
                           )}
+                          {earnQuote && earnQuote.requesterReward > 0 && (
+                            <div className="flex justify-between font-medium text-emerald-700" data-testid="review-requester-bonus">
+                              <span>Requester Bonus</span>
+                              <span className="tabular-nums whitespace-nowrap">+{payoutSymbol}{earnQuote.requesterReward.toFixed(2)}</span>
+                            </div>
+                          )}
+                          {earnQuote && earnQuote.senderReward > 0 && (
+                            <div className="flex justify-between font-medium text-blue-700" data-testid="review-payer-discount">
+                              <span>Payer Discount</span>
+                              <span className="tabular-nums whitespace-nowrap">-{senderSymbol}{earnQuote.senderReward.toFixed(2)}</span>
+                            </div>
+                          )}
                           <div className="flex justify-between gap-4">
                             <span className="text-gray-600">Payer Sends</span>
                             <span className="font-medium text-gray-900 tabular-nums whitespace-nowrap" data-testid="review-sender-pays">
-                              {senderSymbol}{senderPaysAmount.toFixed(2)}
+                              {earnQuote && earnQuote.senderReward > 0 ? (
+                                <>
+                                  <span className="line-through text-gray-400 mr-1.5 text-xs">{senderSymbol}{senderPaysAmount.toFixed(2)}</span>
+                                  {senderSymbol}{Math.max(0, senderPaysAmount - earnQuote.senderReward).toFixed(2)}
+                                </>
+                              ) : (
+                                `${senderSymbol}${senderPaysAmount.toFixed(2)}`
+                              )}
                             </span>
                           </div>
                           <div className="flex justify-between gap-4">

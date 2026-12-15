@@ -48,6 +48,15 @@ import {
   formatHumanDate,
   validateInvoiceDates,
 } from "@shared/invoice-logic";
+import {
+  toStagingReceiveMoneyStatus,
+  safeJsonParse,
+  type AdminReceiveMoneyDetail,
+  type AdminReceiveMoneyListItem,
+  type PayerProfileSnapshot,
+  type ReceiveMoneyInvoiceSnapshot,
+  type RequestEarnQuote,
+} from "@shared/receiveMoneyStaging";
 import { DEMO_PAYER_CREDENTIALS } from "@shared/schema";
 import type {
   MoneyRequest,
@@ -268,6 +277,49 @@ export async function createMoneyRequest(params: {
     }
   }
 
+  const lockMode = payload.lockMode ?? "receive";
+  const clientPaysNum = Number(
+    fromMinorUnits(senderPaysMinorOf(payInAmountMinor, quote.feeMinor, payload.absorbFee), corridor.payInCurrency),
+  );
+  const feeNum = Number(fromMinorUnits(quote.feeMinor, corridor.payInCurrency));
+  const youReceiveNum =
+    quote.payoutAmountMinor !== null
+      ? Number(fromMinorUnits(quote.payoutAmountMinor, corridor.payoutCurrency))
+      : 0;
+  const itemsSubtotal =
+    Array.isArray(payload.invoiceLines) && payload.invoiceLines.length > 0
+      ? Number(payload.invoiceLines.reduce((acc, item) => acc + Number(item.amount || 0), 0).toFixed(2))
+      : null;
+
+  const invoiceSnapshotObj: ReceiveMoneyInvoiceSnapshot = {
+    source: "RHEMITO_WEB",
+    lockMode,
+    amountDriver: lockMode === "send" ? "payer" : "receive",
+    billCurrency: corridor.payInCurrency,
+    payerCountryIso3: corridor.senderCountry,
+    quotedRate: quote.fxRate,
+    absorbFee: payload.absorbFee,
+    taxPercent: payload.taxPercent ?? null,
+    invoiceDiscountType: payload.invoiceDiscountType ?? null,
+    invoiceDiscountValue: payload.invoiceDiscountValue ?? null,
+    itemsSubtotal,
+    fee: feeNum,
+    clientPays: clientPaysNum,
+    youReceive: youReceiveNum,
+    notes: payload.notes ?? null,
+    clientType: payload.senderType,
+    businessName: payload.businessName ?? (payload.senderType === "business" ? payload.senderName ?? null : null),
+    items: payload.invoiceLines ?? [],
+    settlementBank: account.bankName,
+    settlementMasked: maskAccountNumber(account.accountNumber),
+    settlementHolder: account.holderName,
+    settlementCountryIso3: account.country,
+    settlementCurrency: account.currency,
+    settlementCollectionMode: "BANKACCOUNT",
+    settlementBeneficiaryId: account.id,
+    settlementIsInternational: corridor.payInCurrency !== corridor.payoutCurrency,
+  };
+
   const request: MoneyRequest = {
     id: requestId,
     requestNumber: formatDocumentNumber("RM", sequence, yearMonth),
@@ -331,6 +383,12 @@ export async function createMoneyRequest(params: {
     idempotencyKey: payload.idempotencyKey,
     promoCode: promoApplied?.promoCode ?? null,
     promoBonusMinor: promoApplied?.bonusMinor ?? null,
+    lockMode,
+    invoiceSnapshot: JSON.stringify(invoiceSnapshotObj),
+    stagingStatus: "SENT",
+    tun: null,
+    payerAddressJson: null,
+    pendingReviewReason: null,
     createdAt: now,
   };
 
@@ -1063,6 +1121,15 @@ export function toPublicRequestJSON(
     sessionExpiresAt: currentUserId && !sessionExpired && request.sessionExpiresAt ? request.sessionExpiresAt.toISOString() : null,
     isReservedByOther: isProcessingStatus && !isReservedByCurrentUser,
     isPaidByCurrentUser,
+    // Additive Staging Mito mirror fields
+    lockMode: (request.lockMode as "receive" | "send") || "receive",
+    ...(() => {
+      const st = toStagingReceiveMoneyStatus(effective, request.stagingStatus);
+      return { stagingStatus: st.status, stagingStatusLabel: st.statusLabel };
+    })(),
+    invoiceSnapshot: safeJsonParse<ReceiveMoneyInvoiceSnapshot>(request.invoiceSnapshot),
+    payerProfile: currentUserId ? safeJsonParse<PayerProfileSnapshot>(request.payerAddressJson) : null,
+    pendingReviewReason: request.pendingReviewReason ?? null,
   };
 }
 
@@ -1776,6 +1843,405 @@ export function toRequestJSON(request: MoneyRequest) {
     cancelledAt: request.cancelledAt?.toISOString() ?? null,
     failureReason: request.failureReason ?? null,
     createdAt: request.createdAt?.toISOString() ?? null,
+    // Additive Staging Mito mirror fields
+    lockMode: (request.lockMode as "receive" | "send") || "receive",
+    ...(() => {
+      const st = toStagingReceiveMoneyStatus(effectiveStatus(request), request.stagingStatus);
+      return { stagingStatus: st.status, stagingStatusLabel: st.statusLabel };
+    })(),
+    invoiceSnapshot: safeJsonParse<ReceiveMoneyInvoiceSnapshot>(request.invoiceSnapshot),
+    tun: request.tun ?? request.providerPaymentRef ?? null,
+    pendingReviewReason: request.pendingReviewReason ?? null,
+    payerProfile: safeJsonParse<PayerProfileSnapshot>(request.payerAddressJson),
+  };
+}
+
+// ─── Staging Mito Mirror Helpers (Strictly Local DB + Local Bonus Engine) ─────
+
+/** Direction R Receiver KYC pre-clear (mirrors ReceiveMoney/CheckReceiverKyc locally). */
+export async function checkReceiverKyc(userId: string): Promise<{
+  allowed: boolean;
+  kycRequired: boolean;
+  kycStatus: string;
+  message: string;
+}> {
+  const user = await storage.getAuthUserById(userId);
+  if (!user) throw new RequestError(401, "UNAUTHENTICATED", "Sign in to continue.");
+  const passed = user.kycStatus === "passed";
+  return {
+    allowed: passed && user.status === "active",
+    kycRequired: !passed,
+    kycStatus: user.kycStatus,
+    message: passed
+      ? "Receiver KYC verified."
+      : "Complete your identity verification before requesting money.",
+  };
+}
+
+/**
+ * Queries the local PromoCode / Bonus Engine (`BONUS_SERVICE_URL` or `http://localhost:4000`)
+ * for an active `REQUEST_MONEY` scheme matching `currency` and `amount`.
+ * Never writes to Mito Staging; gracefully returns `{ eligible: false }` if unavailable.
+ */
+export async function fetchRequestEarnQuote(
+  currency: string,
+  amount: number,
+): Promise<RequestEarnQuote> {
+  const cur = String(currency || "").trim().toUpperCase();
+  const value = Math.round((Number(amount) || 0) * 100) / 100;
+  const empty: RequestEarnQuote = {
+    eligible: false,
+    requesterReward: 0,
+    requesterCurrency: cur || "GBP",
+    senderReward: 0,
+    senderCurrency: cur || "GBP",
+    potentialTotal: value,
+    requesterText: "",
+    senderText: "",
+    schemeId: null,
+    schemeName: null,
+  };
+  if (!cur || !(value > 0)) return empty;
+
+  const base = (process.env.BONUS_SERVICE_URL || process.env.PROMO_SERVICE_URL || "http://localhost:5050").replace(/\/+$/, "");
+  try {
+    const res = await fetch(`${base}/api/bonus-schemes`, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!res.ok) return empty;
+    const json = (await res.json()) as { data?: any[]; schemes?: any[] } | any[];
+    const rows = Array.isArray(json) ? json : (json.data || json.schemes || []);
+    const today = new Date().toISOString().slice(0, 10);
+    const active = rows.find((row: any) => {
+      const type = String(row?.bonus_type || "").toUpperCase();
+      const status = String(row?.status || "").toUpperCase();
+      const rowCur = String(row?.currency || "").toUpperCase();
+      if (type !== "REQUEST_MONEY" || status !== "ACTIVE" || rowCur !== cur) return false;
+      if (row.start_date && String(row.start_date).slice(0, 10) > today) return false;
+      if (row.end_date && String(row.end_date).slice(0, 10) < today) return false;
+      const minThreshold = Number(row.min_transaction_threshold || 0);
+      if (minThreshold > 0 && value < minThreshold) return false;
+      return true;
+    });
+    if (!active) return empty;
+
+    const method = String(active.commission_type || "FIXED").toUpperCase();
+    let requesterReward = 0;
+    if (method === "PERCENTAGE" || method === "PERCENT") {
+      const pct = Math.min(100, Math.max(0, Number(active.commission_percentage || 0)));
+      requesterReward = (value * pct) / 100;
+    } else {
+      requesterReward = Math.max(0, Number(active.credit_amount || 0));
+    }
+
+    // Combined maximum bonus cap (Requester + Payer treated as ONE request) in Amount or %, % <= 100, and never > request amount
+    const rules = active.eligibility_rules || {};
+    const maxType = String(active.max_bonus_type || rules.maxBonusType || "AMOUNT").toUpperCase();
+    const maxVal = Math.max(0, Number(active.max_bonus_value ?? rules.maxBonusValue ?? active.max_award ?? active.max_reward ?? 0));
+
+    const senderType = String(active.sender_reward_type || rules.senderRewardType || "FIXED").toUpperCase();
+    let senderReward =
+      senderType === "PERCENTAGE" || senderType === "PERCENT"
+        ? (value * Math.min(100, Math.max(0, Number(active.sender_reward_percentage ?? rules.senderRewardPercentage ?? 0)))) / 100
+        : Math.max(0, Number(active.sender_reward || 0));
+
+    const configuredCap =
+      maxVal > 0
+        ? maxType === "PERCENT"
+          ? (value * Math.min(100, maxVal)) / 100
+          : maxVal
+        : value;
+    const combinedCap = Math.min(value, configuredCap);
+
+    const combinedRaw = requesterReward + senderReward;
+    if (combinedRaw > combinedCap && combinedRaw > 0) {
+      const ratio = combinedCap / combinedRaw;
+      requesterReward = Math.floor(requesterReward * ratio * 100) / 100;
+      senderReward = Math.min(
+        Math.floor(senderReward * ratio * 100) / 100,
+        Math.max(0, Math.round((combinedCap - requesterReward) * 100) / 100),
+      );
+    } else {
+      requesterReward = Math.round(requesterReward * 100) / 100;
+      senderReward = Math.round(senderReward * 100) / 100;
+    }
+
+    if (requesterReward <= 0 && senderReward <= 0) return empty;
+
+    const sym = cur === "GBP" ? "£" : cur === "EUR" ? "€" : cur === "USD" ? "$" : cur === "NGN" ? "₦" : `${cur} `;
+    const requesterText =
+      requesterReward > 0
+        ? `Request & Earn: You'll earn an extra ${sym}${requesterReward.toFixed(2)} bonus added to your payout once paid.`
+        : "";
+    const senderText =
+      senderReward > 0
+        ? `Payment discount: Pay this request and get ${sym}${senderReward.toFixed(2)} off your payment.`
+        : "";
+
+    return {
+      eligible: true,
+      requesterReward,
+      requesterCurrency: cur,
+      senderReward,
+      senderCurrency: cur,
+      potentialTotal: Math.round((value + requesterReward) * 100) / 100,
+      requesterText,
+      senderText,
+      schemeId: active.id ?? null,
+      schemeName: active.name ?? null,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+/** Update editable metadata on an active request (mirrors ReceiveMoney/Update). */
+export async function updateActiveMoneyRequest(
+  userId: string,
+  requestId: string,
+  patch: { reference?: string; senderName?: string; senderEmail?: string; notes?: string },
+): Promise<MoneyRequest> {
+  const existing = await storage.getMoneyRequestById(requestId);
+  if (!existing || existing.requesterId !== userId) {
+    throw new RequestError(404, "NOT_FOUND", "Payment request not found.");
+  }
+  const effective = effectiveStatus(existing);
+  if (!["active", "viewed"].includes(effective)) {
+    throw new RequestError(409, "INVALID_STATE", "Only open payment requests can be updated.");
+  }
+  const currentSnap = safeJsonParse<ReceiveMoneyInvoiceSnapshot>(existing.invoiceSnapshot);
+  const nextSnap = currentSnap
+    ? JSON.stringify({ ...currentSnap, notes: patch.notes !== undefined ? patch.notes : currentSnap.notes })
+    : existing.invoiceSnapshot;
+
+  const updated = await storage.updateMoneyRequest(requestId, {
+    reference: patch.reference !== undefined ? patch.reference : existing.reference,
+    senderName: patch.senderName !== undefined ? patch.senderName : existing.senderName,
+    senderEmail: patch.senderEmail !== undefined ? patch.senderEmail.toLowerCase() : existing.senderEmail,
+    invoiceSnapshot: nextSnap,
+  });
+  return updated || existing;
+}
+
+/** Save payer profile details and advance stagingStatus to PAYER_DETAILS (mirrors ReceiveMoney/PayerDetails). */
+export async function savePayerProfileDetails(
+  request: MoneyRequest,
+  profile: PayerProfileSnapshot,
+): Promise<MoneyRequest> {
+  const existingProfile = safeJsonParse<PayerProfileSnapshot>(request.payerAddressJson) || {};
+  const merged: PayerProfileSnapshot = { ...existingProfile, ...profile };
+  const fullName = [merged.firstName, merged.lastName].filter(Boolean).join(" ").trim();
+  const updated = await storage.updateMoneyRequest(request.id, {
+    payerAddressJson: JSON.stringify(merged),
+    payerName: fullName || request.payerName,
+    payerEmail: merged.email ? merged.email.toLowerCase() : request.payerEmail,
+    payerEmailMasked: merged.email ? maskEmail(merged.email) : request.payerEmailMasked,
+    stagingStatus: "PAYER_DETAILS",
+  });
+  return updated || request;
+}
+
+/** Signed-in payer fast-track (mirrors ReceiveMoney/PayAsSignedInUser). */
+export async function payAsSignedInUser(
+  request: MoneyRequest,
+  userId: string,
+): Promise<{ request: MoneyRequest; session: { sessionId: string; expiresAt: string } }> {
+  const user = await storage.getAuthUserById(userId);
+  if (!user) throw new RequestError(401, "UNAUTHENTICATED", "Sign in to continue.");
+  const fullName =
+    user.accountType === "business"
+      ? user.businessName || user.email
+      : [user.firstName, user.middleName, user.lastName].filter(Boolean).join(" ") || user.email;
+
+  await storage.updateMoneyRequest(request.id, {
+    payerUserId: user.id,
+    payerName: fullName,
+    payerEmail: user.email.toLowerCase(),
+    payerEmailMasked: maskEmail(user.email),
+    stagingStatus: "EMAIL_CONFIRMED",
+    payerAddressJson: JSON.stringify({
+      firstName: user.firstName,
+      lastName: user.lastName,
+      email: user.email,
+      phoneE164: user.phone ?? null,
+      countryIso3: user.country ?? null,
+    } satisfies PayerProfileSnapshot),
+  });
+
+  const started = await startPayerSession({
+    requestId: request.id,
+    payerUserId: user.id,
+    payerEmail: user.email,
+    payerName: fullName,
+  });
+  const refreshed = (await storage.getMoneyRequestById(request.id)) || request;
+  return {
+    request: refreshed,
+    session: {
+      sessionId: started.sessionId,
+      expiresAt: started.expiresAt.toISOString(),
+    },
+  };
+}
+
+/** Admin mirror: list all local money requests in Staging Mito Admin format (ReceiveMoney/Admin/List). */
+export async function listAdminReceiveMoney(params: {
+  StartDate?: string;
+  EndDate?: string;
+  Status?: string;
+  SearchingText?: string;
+  PageNo?: number;
+  PageSize?: number;
+}): Promise<{ data: AdminReceiveMoneyListItem[]; totalCount: number; totalPages: number; pageNo: number; pageSize: number }> {
+  const all = await storage.listAllMoneyRequestsRaw();
+  const statusFilter = String(params.Status || "").trim().toUpperCase();
+  const search = String(params.SearchingText || "").trim().toLowerCase();
+  const startMs = params.StartDate ? Date.parse(`${params.StartDate}T00:00:00Z`) : NaN;
+  const endMs = params.EndDate ? Date.parse(`${params.EndDate}T23:59:59.999Z`) : NaN;
+
+  const mapped: AdminReceiveMoneyListItem[] = all.map((r) => {
+    const effective = effectiveStatus(r);
+    const st = toStagingReceiveMoneyStatus(effective, r.stagingStatus);
+    const amountNum = Number(
+      fromMinorUnits(senderPaysMinorOf(r.payInAmountMinor, r.feeMinor, r.absorbFee), r.payInCurrency),
+    );
+    return {
+      id: r.id,
+      referenceNumber: r.requestNumber,
+      status: st.status,
+      statusLabel: st.statusLabel,
+      tun: r.tun ?? r.providerPaymentRef ?? null,
+      furpTransactionId: r.providerPaymentRef ?? null,
+      retailTransactionId: null,
+      dateCreated: (r.createdAt ?? new Date()).toISOString(),
+      platform: "RHEMITO_WEB",
+      receiverName: r.requesterName,
+      payerEmail: r.payerEmail ?? r.senderEmail ?? null,
+      amount: amountNum,
+      currency: r.payInCurrency,
+      description: r.reference ?? r.purpose ?? null,
+    };
+  });
+
+  const filtered = mapped.filter((item) => {
+    if (statusFilter && item.status !== statusFilter) return false;
+    const createdMs = Date.parse(item.dateCreated);
+    if (Number.isFinite(startMs) && createdMs < startMs) return false;
+    if (Number.isFinite(endMs) && createdMs > endMs) return false;
+    if (search) {
+      const hay = [
+        item.referenceNumber,
+        item.tun || "",
+        item.receiverName,
+        item.payerEmail || "",
+        item.description || "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    return true;
+  });
+
+  filtered.sort((a, b) => Date.parse(b.dateCreated) - Date.parse(a.dateCreated));
+  const pageSize = Math.max(1, Math.min(100, Number(params.PageSize) || 10));
+  const totalCount = filtered.length;
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+  const pageNo = Math.max(1, Math.min(totalPages, Number(params.PageNo) || 1));
+  const startIdx = (pageNo - 1) * pageSize;
+
+  return {
+    data: filtered.slice(startIdx, startIdx + pageSize),
+    totalCount,
+    totalPages,
+    pageNo,
+    pageSize,
+  };
+}
+
+/** Admin mirror: single Receive Money detail in Staging Mito Admin format (ReceiveMoney/Admin/Get). */
+export async function getAdminReceiveMoneyDetail(idOrRef: string): Promise<AdminReceiveMoneyDetail | null> {
+  let req = await storage.getMoneyRequestById(idOrRef);
+  if (!req) {
+    const all = await storage.listAllMoneyRequestsRaw();
+    req = all.find((r) => r.requestNumber.toLowerCase() === idOrRef.toLowerCase());
+  }
+  if (!req) return null;
+
+  const requester = await storage.getAuthUserById(req.requesterId);
+  const effective = effectiveStatus(req);
+  const st = toStagingReceiveMoneyStatus(effective, req.stagingStatus);
+  const snap = safeJsonParse<ReceiveMoneyInvoiceSnapshot>(req.invoiceSnapshot);
+  const payerProfile = safeJsonParse<PayerProfileSnapshot>(req.payerAddressJson);
+  const amountNum = Number(
+    fromMinorUnits(senderPaysMinorOf(req.payInAmountMinor, req.feeMinor, req.absorbFee), req.payInCurrency),
+  );
+  const feeNum = Number(fromMinorUnits(req.feeMinor, req.payInCurrency));
+  const youReceiveNum =
+    req.payoutAmountMinor !== null
+      ? Number(fromMinorUnits(req.payoutAmountMinor, req.payoutCurrency))
+      : 0;
+
+  return {
+    id: req.id,
+    referenceNumber: req.requestNumber,
+    status: st.status,
+    statusLabel: st.statusLabel,
+    localStatus: effective,
+    tun: req.tun ?? req.providerPaymentRef ?? null,
+    furpTransactionId: req.providerPaymentRef ?? null,
+    retailTransactionId: null,
+    dateCreated: (req.createdAt ?? new Date()).toISOString(),
+    dateModified: (req.paidOutAt ?? req.fundedAt ?? req.viewedAt ?? req.createdAt ?? new Date()).toISOString(),
+    expireAtUtc: req.expiresAt.toISOString(),
+    paidAtUtc: (req.paidOutAt ?? req.fundedAt)?.toISOString() ?? null,
+    isExpired: effective === "expired",
+    canShareLink: ["active", "viewed"].includes(effective),
+    emailConfirmed: Boolean(req.payerEmail || req.stagingStatus === "EMAIL_CONFIRMED" || req.stagingStatus === "PAYER_DETAILS"),
+    pendingReviewReason: req.pendingReviewReason ?? null,
+    invoiceReference: req.reference ?? null,
+    invoiceFileName: null,
+    platform: "RHEMITO_WEB",
+    receiverName: req.requesterName,
+    receiverEmail: requester?.email ?? null,
+    receiverPhone: requester?.phone ?? null,
+    receiverUserId: req.requesterId,
+    payerEmail: req.payerEmail ?? req.senderEmail ?? null,
+    payerPhoneE164: payerProfile?.phoneE164 ?? req.senderPhone ?? null,
+    payerUserId: req.payerUserId ?? null,
+    payerProfile: payerProfile ?? (req.payerName || req.senderName
+      ? {
+          firstName: (req.payerName || req.senderName || "").split(" ")[0] || null,
+          lastName: (req.payerName || req.senderName || "").split(" ").slice(1).join(" ") || null,
+          email: req.payerEmail ?? req.senderEmail ?? null,
+        }
+      : null),
+    amount: amountNum,
+    currency: req.payInCurrency,
+    description: req.reference ?? req.purpose ?? null,
+    invoice: snap ?? {
+      source: "RHEMITO_WEB",
+      lockMode: (req.lockMode as "receive" | "send") || "receive",
+      amountDriver: req.lockMode === "send" ? "payer" : "receive",
+      billCurrency: req.payInCurrency,
+      payerCountryIso3: req.senderCountry,
+      quotedRate: req.fxRate !== null ? Number(req.fxRate) : null,
+      absorbFee: req.absorbFee,
+      fee: feeNum,
+      clientPays: amountNum,
+      youReceive: youReceiveNum,
+      clientType: (req.senderType as "individual" | "business") || "individual",
+      settlementBank: req.payoutAccountBankName,
+      settlementMasked: req.payoutAccountMasked,
+      settlementHolder: req.payoutAccountHolderName,
+      settlementCountryIso3: req.payoutAccountCountry,
+      settlementCurrency: req.payoutCurrency,
+      settlementCollectionMode: "BANKACCOUNT",
+      settlementBeneficiaryId: req.payoutAccountId,
+      settlementIsInternational: req.payInCurrency !== req.payoutCurrency,
+      items: [],
+    },
   };
 }
 

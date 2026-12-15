@@ -16,6 +16,13 @@ import { CORRIDORS, corridorsForRequester, findCorridor } from "./corridors";
 import { computeQuote, toRequestJSON } from "./requestService";
 import {
   checkEligibility,
+  checkReceiverKyc,
+  fetchRequestEarnQuote,
+  updateActiveMoneyRequest,
+  savePayerProfileDetails,
+  payAsSignedInUser,
+  listAdminReceiveMoney,
+  getAdminReceiveMoneyDetail,
   createMoneyRequest,
   createPayinIntent,
   releasePayinIntent,
@@ -1070,6 +1077,144 @@ export function registerRequestMoneyRoutes(app: Express): void {
     await processPayinWebhook(signed.rawBody, signed.signature);
     res.json({ success: true, note: "Development provider simulation — settlement via signed webhook." });
   }));
+
+  // ─── Staging Mito Mirror Endpoints (Strictly Local DB — Zero Staging Writes) ─
+
+  // Direction R receiver KYC pre-clear (mirrors ReceiveMoney/CheckReceiverKyc)
+  app.post("/api/request-money/check-receiver-kyc", async (req, res) => {
+    try {
+      const userId = requireStrictAuth(req);
+      const result = await checkReceiverKyc(userId);
+      res.json({ data: result });
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
+
+  // Live Request & Earn campaign quote from local PromoCode bonus engine (mirrors ReceiveMoney/RewardQuote)
+  app.get("/api/request-money/reward-quote", async (req, res) => {
+    try {
+      const currency = String(req.query.currency ?? "GBP");
+      const amount = Number(req.query.amount ?? 0);
+      const quote = await fetchRequestEarnQuote(currency, amount);
+      res.json({ data: quote });
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
+
+  // Update editable fields on an active request (mirrors ReceiveMoney/Update)
+  app.patch("/api/request-money/requests/:id", async (req, res) => {
+    try {
+      const userId = requireStrictAuth(req);
+      const { reference, senderName, senderEmail, notes } = req.body ?? {};
+      const updated = await updateActiveMoneyRequest(userId, req.params.id, {
+        reference,
+        senderName,
+        senderEmail,
+        notes,
+      });
+      res.json({ data: { request: toRequestJSON(updated) } });
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
+
+  // Signed-in payer fast-track (mirrors ReceiveMoney/PayAsSignedInUser)
+  const handlePayAsSignedIn = async (req: Request, res: Response, isEmailLink: boolean) => {
+    try {
+      const userId = req.session?.userId;
+      if (!userId) {
+        return res.status(401).json({ error: { code: "UNAUTHENTICATED", message: "Sign in to continue as a Rhemito user." } });
+      }
+      const token = isEmailLink ? req.params.emailToken : req.params.token;
+      const found = await getRequestByTokenOrEmailToken(token);
+      if (!found) return res.status(404).json({ error: { code: "NOT_FOUND", message: "Payment link not found." } });
+      const { request, session } = await payAsSignedInUser(found.request, userId);
+      const user = await storage.getAuthUserById(userId);
+      res.json({
+        data: {
+          request: toPublicRequestJSON(request, isEmailLink, userId, user?.email),
+          session,
+        },
+      });
+    } catch (err) {
+      return handleError(res, err);
+    }
+  };
+  app.post("/api/public/requests/:token/pay-as-signed-in", (req, res) => handlePayAsSignedIn(req, res, false));
+  app.post("/api/public/requests/e/:emailToken/pay-as-signed-in", (req, res) => handlePayAsSignedIn(req, res, true));
+
+  // Save payer profile details (mirrors ReceiveMoney/PayerDetails)
+  const handlePayerDetails = async (req: Request, res: Response, isEmailLink: boolean) => {
+    try {
+      const token = isEmailLink ? req.params.emailToken : req.params.token;
+      const found = await getRequestByTokenOrEmailToken(token);
+      if (!found) return res.status(404).json({ error: { code: "NOT_FOUND", message: "Payment link not found." } });
+      const updated = await savePayerProfileDetails(found.request, req.body ?? {});
+      res.json({
+        data: {
+          request: toPublicRequestJSON(updated, isEmailLink, req.session?.userId),
+        },
+      });
+    } catch (err) {
+      return handleError(res, err);
+    }
+  };
+  app.post("/api/public/requests/:token/payer-details", (req, res) => handlePayerDetails(req, res, false));
+  app.post("/api/public/requests/e/:emailToken/payer-details", (req, res) => handlePayerDetails(req, res, true));
+
+  // Optional guest payer password creation (mirrors ReceiveMoney/SetPassword — local DB only)
+  app.post("/api/public/requests/:token/set-password", async (req, res) => {
+    try {
+      const found = await getRequestByTokenOrEmailToken(req.params.token);
+      if (!found) return res.status(404).json({ error: { code: "NOT_FOUND", message: "Payment link not found." } });
+      const password = String(req.body?.password ?? "");
+      if (password.length < 8) {
+        return res.status(400).json({ error: { code: "VALIDATION_ERROR", message: "Password must be at least 8 characters." } });
+      }
+      const email = found.request.payerEmail || found.request.senderEmail;
+      if (email) {
+        const existing = await storage.getAuthUserByEmail(email.toLowerCase());
+        if (existing) {
+          const passwordHash = await bcrypt.hash(password, 10);
+          await storage.updateAuthUser(existing.id, { passwordHash });
+        }
+      }
+      res.json({ data: { saved: true } });
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
+
+  // Local Admin mirror endpoints for PromoCode / Local Mito Admin (ReceiveMoney/Admin/List & Admin/Get)
+  app.get("/api/admin/receive-money", async (req, res) => {
+    try {
+      const result = await listAdminReceiveMoney({
+        StartDate: typeof req.query.StartDate === "string" ? req.query.StartDate : undefined,
+        EndDate: typeof req.query.EndDate === "string" ? req.query.EndDate : undefined,
+        Status: typeof req.query.Status === "string" ? req.query.Status : undefined,
+        SearchingText: typeof req.query.SearchingText === "string" ? req.query.SearchingText : undefined,
+        PageNo: req.query.PageNo ? Number(req.query.PageNo) : undefined,
+        PageSize: req.query.PageSize ? Number(req.query.PageSize) : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
+
+  app.get("/api/admin/receive-money/:id", async (req, res) => {
+    try {
+      const detail = await getAdminReceiveMoneyDetail(req.params.id);
+      if (!detail) {
+        return res.status(404).json({ error: { code: "NOT_FOUND", message: "Receive Money request not found." } });
+      }
+      res.json({ data: detail });
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
 
   startRequestSweep();
 }

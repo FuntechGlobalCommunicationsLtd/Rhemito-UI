@@ -11,6 +11,7 @@ import CollectionAccount from "@/pages/CollectionAccount";
 import Transactions from "@/pages/Transactions";
 import Invoices from "@/pages/Invoices";
 import RequestPayment from "@/pages/RequestPayment";
+import ReceiveMoneyDetail from "@/pages/ReceiveMoneyDetail";
 import RequestCheckout from "@/pages/RequestCheckout";
 import SendInvoice from "@/pages/SendInvoice";
 import SentInvoiceDetails from "@/pages/SentInvoiceDetails";
@@ -87,6 +88,7 @@ function Router() {
     <Switch>
       <Route path="/" component={Dashboard} />
       <Route path="/overview/collectionaccount" component={CollectionAccount} />
+      <Route path="/transactions/receive-money/:id" component={ReceiveMoneyDetail} />
       <Route path="/transactions" component={Transactions} />
       <Route path="/invoices" component={Invoices} />
       <Route path="/request-payment" component={RequestPayment} />

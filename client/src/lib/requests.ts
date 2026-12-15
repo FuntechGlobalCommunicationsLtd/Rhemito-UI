@@ -4,6 +4,14 @@
 
 import { apiRequest } from "@/lib/queryClient";
 import type { InvoiceExpiry, PaymentPurpose } from "@shared/schema";
+import type {
+  AmountLockMode,
+  InvoiceLineItem,
+  PayerProfileSnapshot,
+  ReceiveMoneyInvoiceSnapshot,
+  RequestEarnQuote,
+  StagingReceiveMoneyStatus,
+} from "@shared/receiveMoneyStaging";
 
 export interface Eligibility {
   authenticated: true;
@@ -84,6 +92,13 @@ export interface MoneyRequestView {
   createdAt: string | null;
   fundedAt: string | null;
   paidOutAt: string | null;
+  lockMode?: AmountLockMode;
+  stagingStatus?: StagingReceiveMoneyStatus;
+  stagingStatusLabel?: string;
+  invoiceSnapshot?: ReceiveMoneyInvoiceSnapshot | null;
+  tun?: string | null;
+  pendingReviewReason?: string | null;
+  payerProfile?: PayerProfileSnapshot | null;
 }
 
 export interface PayerSavedBankAccount {
@@ -148,6 +163,12 @@ export interface PublicRequestView {
     accountNumber: string;
     paymentReference: string;
   };
+  lockMode?: AmountLockMode;
+  stagingStatus?: StagingReceiveMoneyStatus;
+  stagingStatusLabel?: string;
+  invoiceSnapshot?: ReceiveMoneyInvoiceSnapshot | null;
+  payerProfile?: PayerProfileSnapshot | null;
+  pendingReviewReason?: string | null;
 }
 
 export interface CreateRequestInput {
@@ -174,6 +195,14 @@ export interface CreateRequestInput {
   idempotencyKey: string;
   /** Optional Receive Money promo code: the requester earns a bonus once the request is paid out. */
   promoCode?: string;
+  /** Staging Mito additive fields */
+  lockMode?: AmountLockMode;
+  notes?: string;
+  businessName?: string;
+  taxPercent?: number;
+  invoiceDiscountType?: "FIXED" | "PERCENT";
+  invoiceDiscountValue?: number;
+  invoiceLines?: InvoiceLineItem[];
 }
 
 async function getJSON<T>(url: string): Promise<T> {
@@ -571,4 +600,108 @@ export function lastSuccessfulPayerAmount(
       String(b.paidOutAt ?? b.createdAt ?? "").localeCompare(String(a.paidOutAt ?? a.createdAt ?? "")),
     )[0];
   return last ? { amount: last.payInAmount, currency: last.payInCurrency } : null;
+}
+
+// ─── Staging Mito Mirror API Wrappers (Local DB Only) ─────────────────────────
+
+export async function getRequest(id: string): Promise<{ request: MoneyRequestView }> {
+  const res = await fetch(`/api/request-money/requests/${encodeURIComponent(id)}`, {
+    credentials: "include",
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw Object.assign(new Error(json?.error?.message ?? "Payment request not found."), {
+      status: res.status,
+    });
+  }
+  return json.data;
+}
+
+export async function checkReceiverKyc(): Promise<{
+  allowed: boolean;
+  kycRequired: boolean;
+  kycStatus: string;
+  message: string;
+}> {
+  const res = await apiRequest("POST", "/api/request-money/check-receiver-kyc", {});
+  const json = await res.json();
+  return json.data;
+}
+
+export async function getRequestEarnQuote(
+  currency: string,
+  amount: number,
+): Promise<RequestEarnQuote> {
+  const res = await fetch(
+    `/api/request-money/reward-quote?currency=${encodeURIComponent(currency)}&amount=${encodeURIComponent(String(amount))}`,
+    { credentials: "include" },
+  );
+  if (!res.ok) {
+    return {
+      eligible: false,
+      requesterReward: 0,
+      requesterCurrency: currency,
+      senderReward: 0,
+      senderCurrency: currency,
+      potentialTotal: amount,
+      requesterText: "",
+      senderText: "",
+    };
+  }
+  const json = await res.json();
+  return json.data;
+}
+
+export async function payAsSignedIn(
+  token: string,
+  isEmailLink = false,
+): Promise<{ request: PublicRequestView; session: { sessionId: string; expiresAt: string } }> {
+  const prefix = isEmailLink ? "/api/public/requests/e/" : "/api/public/requests/";
+  const res = await fetch(`${prefix}${encodeURIComponent(token)}/pay-as-signed-in`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: "{}",
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw Object.assign(new Error(json?.error?.message ?? "Could not continue as signed-in user."), {
+      status: res.status,
+      code: json?.error?.code,
+    });
+  }
+  return json.data;
+}
+
+export async function savePayerDetails(
+  token: string,
+  profile: PayerProfileSnapshot,
+  isEmailLink = false,
+): Promise<{ request: PublicRequestView }> {
+  const prefix = isEmailLink ? "/api/public/requests/e/" : "/api/public/requests/";
+  const res = await fetch(`${prefix}${encodeURIComponent(token)}/payer-details`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify(profile),
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(json?.error?.message ?? "Could not save payer details.");
+  }
+  return json.data;
+}
+
+export async function setPayerPassword(token: string, password: string): Promise<{ saved: boolean }> {
+  const res = await fetch(`/api/public/requests/${encodeURIComponent(token)}/set-password`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify({ password }),
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(json?.error?.message ?? "Could not save password.");
+  }
+  return json.data;
 }

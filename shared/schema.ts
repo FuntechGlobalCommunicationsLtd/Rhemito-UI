@@ -896,6 +896,13 @@ export const moneyRequests = pgTable("money_requests", {
   // Receive Money promo code (bonus from Mito) and the bonus reserved for the requester, minor units of payoutCurrency
   promoCode: text("promo_code"),
   promoBonusMinor: bigint("promo_bonus_minor", { mode: "number" }),
+  // Staging Mito Receive Money additive mirror fields (non-breaking)
+  lockMode: text("lock_mode").notNull().default("receive"),
+  invoiceSnapshot: text("invoice_snapshot"),
+  stagingStatus: text("staging_status"),
+  tun: text("tun"),
+  payerAddressJson: text("payer_address_json"),
+  pendingReviewReason: text("pending_review_reason"),
   createdAt: timestamp("created_at").defaultNow(),
 });
 
@@ -1043,6 +1050,23 @@ export const createMoneyRequestSchema = z
     idempotencyKey: z.string().min(8),
     // Optional Receive Money promo code: the requester earns a bonus (Mito) once the request is paid out.
     promoCode: z.string().trim().max(20).optional().or(z.literal("")).transform((v) => v || undefined),
+    // Staging Mito Receive Money additive fields (all optional for full backward compatibility)
+    lockMode: z.enum(["receive", "send"]).optional().default("receive"),
+    notes: z.string().trim().max(1000).optional(),
+    businessName: z.string().trim().max(140).optional(),
+    taxPercent: z.number().min(0).max(100).optional(),
+    invoiceDiscountType: z.enum(["FIXED", "PERCENT"]).optional(),
+    invoiceDiscountValue: z.number().min(0).optional(),
+    invoiceLines: z
+      .array(
+        z.object({
+          description: z.string().trim().min(1),
+          quantity: z.number().positive(),
+          unitPrice: z.number().nonnegative(),
+          amount: z.number().nonnegative(),
+        }),
+      )
+      .optional(),
   });
 
 export type CreateMoneyRequestPayload = z.infer<typeof createMoneyRequestSchema>;
