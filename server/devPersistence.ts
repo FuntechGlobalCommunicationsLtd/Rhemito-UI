@@ -13,7 +13,9 @@ import fs from "fs";
 import path from "path";
 import type { EventEmitter } from "events";
 
-const SNAPSHOT_DIR = path.resolve(process.cwd(), ".dev-state");
+const SNAPSHOT_DIR = process.env.STATE_DIR
+  ? path.resolve(process.env.STATE_DIR)
+  : path.resolve(process.cwd(), ".dev-state");
 const SNAPSHOT_FILE = path.join(SNAPSHOT_DIR, "auth-snapshot.json");
 
 export interface DevSnapshot {
@@ -101,7 +103,7 @@ let writeTimer: NodeJS.Timeout | null = null;
 let latestSnapshot: DevSnapshot | null = null;
 
 export function queuePersist(build: () => DevSnapshot, emitter?: EventEmitter): void {
-  if (process.env.NODE_ENV === "production") return;
+  if (process.env.NODE_ENV === "test" || process.env.VITEST) return;
   latestSnapshot = build();
   if (writeTimer) return; // debounced write-through
   writeTimer = setTimeout(() => {

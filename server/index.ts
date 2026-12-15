@@ -47,9 +47,11 @@ export function log(message: string, source = "express") {
 }
 
 async function main() {
-  // Seed demo notifications so /notifications/demo-notification-* URLs render
-  // real content on a fresh boot. Idempotent.
-  seedDemoNotifications();
+  // Seed demo notifications only in test/fixture mode — runtime maintains only
+  // real notifications triggered by user actions.
+  if (process.env.SEED_DEMO_DATA === "1" || process.env.NODE_ENV === "test" || Boolean(process.env.VITEST)) {
+    seedDemoNotifications();
+  }
 
   const app = express();
   const httpServer = createServer(app);
@@ -88,11 +90,9 @@ async function main() {
     }),
   );
 
-  // Development only: restore registered users / pending OTPs from the dev
-  // snapshot so restarts do not silently log everyone out. Invoices, money
-  // requests and payout accounts ride along so mid-test journeys survive
-  // restarts too. Production uses real persistence infrastructure instead.
-  if (process.env.NODE_ENV !== "production") {
+  // Restore persisted users, invoices, money requests, and transactions on boot
+  // so created records survive restarts (skipped only in automated tests).
+  if (process.env.NODE_ENV !== "test" && !process.env.VITEST) {
     const { loadSnapshot } = await import("./devPersistence");
     const snapshot = loadSnapshot();
     if (snapshot) {

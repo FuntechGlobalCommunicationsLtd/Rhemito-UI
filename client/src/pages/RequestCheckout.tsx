@@ -237,6 +237,37 @@ export default function RequestCheckout() {
     retry: false,
   });
 
+  // Live Payer Discount quote from local PromoCode REQUEST_MONEY scheme (shared across ALL checkout steps)
+  const { data: senderQuote = null } = useQuery<RequestEarnQuote | null>({
+    queryKey: [
+      "request-earn-quote",
+      request?.requestNumber,
+      request?.payoutCurrency || request?.currency,
+      request?.payoutAmount,
+      request?.currency,
+      request?.amount,
+    ],
+    enabled: Boolean(request && (request.payoutCurrency || request.currency) && Number(request.payoutAmount ?? request.amount ?? 0) > 0),
+    staleTime: 0,
+    refetchOnWindowFocus: true,
+    queryFn: async () => {
+      if (!request) return null;
+      const payoutAmt = Number(request.payoutAmount ?? request.amount ?? 0);
+      const payAmt = Number(request.amount ?? 0);
+      const primaryCur = request.payoutCurrency || request.currency;
+      let q = await getRequestEarnQuote(primaryCur, payoutAmt);
+      if ((!q.eligible || q.senderReward <= 0) && request.currency && request.currency !== primaryCur && payAmt > 0) {
+        q = await getRequestEarnQuote(request.currency, payAmt);
+      }
+      return q.eligible && q.senderReward > 0 ? q : null;
+    },
+  });
+
+  const grossPayAmount = Number(request?.amount || 0);
+  const payerDiscountAmt = senderQuote?.senderReward ?? 0;
+  const netPayAmount = Math.max(0, Math.round((grossPayAmount - payerDiscountAmt) * 100) / 100);
+  const effectivePayAmount = payerDiscountAmt > 0 ? netPayAmount.toFixed(2) : (request?.amount ?? "0.00");
+
   // Only pre-fill email when the user arrived from the emailed link (/pay/e/:emailToken)
   // AND the request actually has the recipient's email. When the user pastes or clicks
   // a shared link (/pay/:token), we do not know their email — they must enter it and verify with OTP/PIN.
@@ -1117,7 +1148,7 @@ export default function RequestCheckout() {
             <div className="rounded-xl border border-border divide-y divide-border text-xs">
               <Row label="Request Number" value={request.requestNumber} />
               <Row label="Requested by" value={request.requesterName} />
-              <Row label="Amount" value={`${symbol}${request.amount} ${request.currency}`} />
+              <Row label="Amount" value={`${symbol}${effectivePayAmount} ${request.currency}`} />
               <Row label="Status" value="Payment in Progress" />
             </div>
 
@@ -1155,7 +1186,7 @@ export default function RequestCheckout() {
           <p className="text-sm text-slate-700 text-center">Your transfer has been submitted and is being processed. You will receive a receipt by email once confirmed.</p>
           <div className="rounded-xl border border-border divide-y divide-border text-xs">
             <Row label="Request" value={request.requestNumber} />
-            <Row label="Amount" value={`${symbol}${request.amount} ${request.currency}`} />
+            <Row label="Amount" value={`${symbol}${effectivePayAmount} ${request.currency}`} />
             <Row label="Status" value="Payment Processing" />
           </div>
           <p className="text-xs text-center text-muted-foreground">Returning home in {redirectCountdown}s. This page updates automatically.</p>
@@ -1182,7 +1213,7 @@ export default function RequestCheckout() {
             </div>
             <div className="flex justify-between">
               <span className="text-muted-foreground">Amount:</span>
-              <span className="font-bold text-slate-900">{symbol}{request.amount} {request.currency}</span>
+              <span className="font-bold text-slate-900">{symbol}{effectivePayAmount} {request.currency}</span>
             </div>
             <div className="flex justify-between">
               <span className="text-muted-foreground">Method:</span>
@@ -1264,10 +1295,10 @@ export default function RequestCheckout() {
   // ─── 3. ACTIVE RHEMITO PAYMENT FLOW (SenderScreen-5..8, Add-bank, Cancel Payment) ────
 
   if (step === "session_active") {
-    const formattedCurrencyAmount = formatDisplayCurrencyAmount(request.currency, request.amount);
+    const formattedCurrencyAmount = formatDisplayCurrencyAmount(request.currency, effectivePayAmount);
     const exactAmountText =
       request.currency === "NGN"
-        ? `NGN ${formatMoney(request.amount)}`
+        ? `NGN ${formatMoney(effectivePayAmount)}`
         : formattedCurrencyAmount;
     const collectionAccountName = request.collectionAccount?.accountName || `PWA - MITO-${request.requesterName.toUpperCase()}`;
     const collectionBankName = request.collectionAccount?.bankName || (request.currency === "NGN" ? "Fidelity" : "ClearBank");
@@ -1961,7 +1992,7 @@ export default function RequestCheckout() {
     return (
       <Shell>
         <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="w-full max-w-xl">
-          <MitoSummaryCard request={request} busy={busy} onPay={handlePayNowClick} />
+          <MitoSummaryCard request={request} senderQuote={senderQuote} busy={busy} onPay={handlePayNowClick} />
         </motion.div>
       </Shell>
     );
@@ -2016,10 +2047,20 @@ export default function RequestCheckout() {
             </div>
 
             <div>
-              <p className="text-xs text-slate-500">{request.absorbFee === false ? "They receive" : "You pay"}</p>
-              <p className="text-5xl font-bold tracking-tight text-blue-600 mt-1" data-testid="checkout-amount">
-                {formatDisplayCurrencyAmount(request.currency, request.amount)}
+              <p className="text-xs text-slate-500">
+                {payerDiscountAmt > 0 ? "You pay" : request.absorbFee === false ? "They receive" : "You pay"}
               </p>
+              <p className="text-5xl font-bold tracking-tight text-blue-600 mt-1" data-testid="checkout-amount">
+                {formatDisplayCurrencyAmount(request.currency, effectivePayAmount)}
+              </p>
+              {payerDiscountAmt > 0 ? (
+                <p className="text-xs text-emerald-700 font-semibold mt-1">
+                  <span className="line-through text-slate-400 mr-1.5">
+                    {formatDisplayCurrencyAmount(request.currency, grossPayAmount)}
+                  </span>
+                  Save {formatDisplayCurrencyAmount(request.currency, payerDiscountAmt)}
+                </p>
+              ) : null}
             </div>
           </div>
 
@@ -2628,24 +2669,17 @@ function PaymentBreakdown({ request, payerDiscount = 0 }: { request: PublicReque
   );
 }
 
-function MitoSummaryCard({ request, busy, onPay }: { request: PublicRequestView; busy?: boolean; onPay: () => void }) {
-  const [senderQuote, setSenderQuote] = useState<RequestEarnQuote | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    const payoutAmt = Number(request.payoutAmount ?? request.amount ?? 0);
-    const payAmt = Number(request.amount ?? 0);
-    const primaryCur = request.payoutCurrency || request.currency;
-    if (!primaryCur || !(payoutAmt > 0)) return;
-    (async () => {
-      let q = await getRequestEarnQuote(primaryCur, payoutAmt);
-      if ((!q.eligible || q.senderReward <= 0) && request.currency && request.currency !== primaryCur && payAmt > 0) {
-        q = await getRequestEarnQuote(request.currency, payAmt);
-      }
-      if (!cancelled) setSenderQuote(q.eligible && q.senderReward > 0 ? q : null);
-    })();
-    return () => { cancelled = true; };
-  }, [request.requestNumber, request.payoutCurrency, request.currency, request.payoutAmount, request.amount]);
-
+function MitoSummaryCard({
+  request,
+  senderQuote,
+  busy,
+  onPay,
+}: {
+  request: PublicRequestView;
+  senderQuote: RequestEarnQuote | null;
+  busy?: boolean;
+  onPay: () => void;
+}) {
   const grossPay = Number(request.amount || 0);
   const discountAmt = senderQuote?.senderReward ?? 0;
   const netPay = Math.max(0, grossPay - discountAmt);
@@ -2670,7 +2704,9 @@ function MitoSummaryCard({ request, busy, onPay }: { request: PublicRequestView;
           ) : null}
         </div>
         <div>
-          <p className="text-xs text-slate-500">{request.absorbFee === false ? "They receive" : "You pay"}</p>
+          <p className="text-xs text-slate-500">
+            {discountAmt > 0 ? "You pay" : request.absorbFee === false ? "They receive" : "You pay"}
+          </p>
           <p className="text-5xl font-bold tracking-tight text-blue-600 mt-1" data-testid="checkout-amount">
             {formatDisplayCurrencyAmount(request.currency, discountAmt > 0 ? netPay : request.amount)}
           </p>

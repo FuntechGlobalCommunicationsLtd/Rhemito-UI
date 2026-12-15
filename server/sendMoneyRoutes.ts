@@ -16,7 +16,8 @@ import { dispatchNotification } from "./notificationService";
 import { onTransferEvent, syncCustomer } from "./rewardsService";
 import * as promo from "./promo";
 import * as bonus from "./bonus";
-import { toMinorUnits, fromMinorUnits } from "@shared/money";
+import { toMinorUnits, fromMinorUnits, senderPaysMinorOf } from "@shared/money";
+import { effectiveStatus } from "./requestService";
 import { formatDocumentNumber } from "@shared/invoice-logic";
 import {
   createSendMoneyTransactionSchema,
@@ -2169,7 +2170,72 @@ export function registerSendMoneyRoutes(app: Express): void {
     try {
       const userId = requireStrictAuth(req);
       const transactions = await storage.listSendMoneyTransactionsByOwner(userId);
-      return res.json({ data: transactions.map(toView), meta: { total: transactions.length } });
+      const views: SendMoneyTransactionView[] = transactions.map(toView);
+
+      // Include Receive Money requests paid (or in-flight) by this user as the Payer
+      // so the Payer sees their outgoing request-money payments in Recent Transactions.
+      const user = await storage.getAuthUserById(userId);
+      const userEmail = user?.email?.trim().toLowerCase() ?? "";
+      const allRequests = await storage.listAllMoneyRequestsRaw();
+      const payerRequests = allRequests.filter((r) => {
+        if (r.requesterId === userId) return false;
+        const matchesUser =
+          r.payerUserId === userId ||
+          (Boolean(userEmail) && r.payerEmail?.trim().toLowerCase() === userEmail);
+        if (!matchesUser) return false;
+        const st = effectiveStatus(r);
+        return [
+          "authorisation_in_progress",
+          "payment_processing",
+          "payment_pending",
+          "funded",
+          "payout_pending",
+          "paid_out",
+          "failed",
+        ].includes(st);
+      });
+
+      for (const r of payerRequests) {
+        const st = effectiveStatus(r);
+        const mappedStatus =
+          st === "funded" || st === "payout_pending" || st === "paid_out"
+            ? "completed"
+            : st === "failed"
+              ? "failed"
+              : "pending";
+        const senderPaysMinor = senderPaysMinorOf(r.payInAmountMinor, r.feeMinor, r.absorbFee);
+        const createdIso = (r.createdAt ?? new Date()).toISOString();
+        const paidIso = (r.paidOutAt ?? r.fundedAt)?.toISOString() ?? null;
+        views.push({
+          id: r.id,
+          reference: r.requestNumber,
+          recipientName: r.requesterName,
+          service: "bank_deposit",
+          paymentMethod: (r.paymentMethod as any) || "card",
+          sendCurrency: r.payInCurrency,
+          sendAmount: fromMinorUnits(senderPaysMinor, r.payInCurrency),
+          receiveCurrency: r.payoutCurrency,
+          receiveAmount: fromMinorUnits(r.payoutAmountMinor ?? r.payInAmountMinor, r.payoutCurrency),
+          fee: fromMinorUnits(r.feeMinor, r.payInCurrency),
+          exchangeRate: r.fxRate ? String(r.fxRate) : "1",
+          promoCode: null,
+          promoDiscount: null,
+          bonusCredit: null,
+          bonusCreditMode: null,
+          status: mappedStatus,
+          createdAt: createdIso,
+          paidAt: paidIso,
+          cancelledAt: r.cancelledAt ? r.cancelledAt.toISOString() : null,
+        });
+      }
+
+      views.sort(
+        (a, b) =>
+          Math.max(Date.parse(b.paidAt || ""), Date.parse(b.createdAt || "")) -
+          Math.max(Date.parse(a.paidAt || ""), Date.parse(a.createdAt || "")),
+      );
+
+      return res.json({ data: views, meta: { total: views.length } });
     } catch (err) {
       handleError(res, err);
     }

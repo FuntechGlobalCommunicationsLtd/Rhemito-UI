@@ -229,7 +229,7 @@ export class MemStorage implements IStorage {
       this.groupPayCampaignsMap.set(c.id, c as GroupPayCampaign);
     }
     for (const ct of groupPayContributions) {
-      if (!ct?.id) continue;
+      if (!ct?.id || demoCampaignIds.has(String(ct.campaignId ?? ""))) continue;
       this.groupPayContributionsMap.set(ct.id, ct as GroupPayContribution);
     }
 
@@ -281,19 +281,27 @@ export class MemStorage implements IStorage {
   }
 
   private persistDevSnapshot(): void {
-    if (process.env.NODE_ENV === "production") return;
+    if (process.env.NODE_ENV === "test" || process.env.VITEST) return;
     import("./devPersistence").then(({ queuePersist }) => {
       queuePersist(() => ({
         authUsers: Array.from(this.authUsersMap.values()).map((u) => ({ ...u })) as unknown as Array<Record<string, unknown>>,
         otpCodes: Array.from(this.otpCodesMap.values()).map((o) => ({ ...o })) as unknown as Array<Record<string, unknown>>,
-        groupPayCampaigns: Array.from(this.groupPayCampaignsMap.values()).map((c) => ({ ...c })) as unknown as Array<Record<string, unknown>>,
-        groupPayContributions: Array.from(this.groupPayContributionsMap.values()).map((c) => ({ ...c })) as unknown as Array<Record<string, unknown>>,
+        groupPayCampaigns: Array.from(this.groupPayCampaignsMap.values())
+          .filter((c) => c.id !== "demo-campaign-1" && c.id !== "demo-campaign-2")
+          .map((c) => ({ ...c })) as unknown as Array<Record<string, unknown>>,
+        groupPayContributions: Array.from(this.groupPayContributionsMap.values())
+          .filter((c) => c.campaignId !== "demo-campaign-1" && c.campaignId !== "demo-campaign-2")
+          .map((c) => ({ ...c })) as unknown as Array<Record<string, unknown>>,
         sessions: {},
-        invoices: Array.from(this.invoicesMap.values()).map((i) => ({ ...i })) as unknown as Array<Record<string, unknown>>,
+        invoices: Array.from(this.invoicesMap.values())
+          .filter((i) => !String(i.id).startsWith("demo_inv_") && !String(i.id).startsWith("demo_gen_inv_"))
+          .map((i) => ({ ...i })) as unknown as Array<Record<string, unknown>>,
         invoiceDocuments: Array.from(this.invoiceDocumentsMap.values()).map((d) => ({ ...d })) as unknown as Array<Record<string, unknown>>,
         invoiceEvents: Array.from(this.invoiceEventsMap.values()).map((e) => ({ ...e })) as unknown as Array<Record<string, unknown>>,
         clientEmails: Array.from(this.clientEmailsMap.values()).map((m) => ({ ...m })) as unknown as Array<Record<string, unknown>>,
-        moneyRequests: Array.from(this.moneyRequestsMap.values()).map((r) => ({ ...r })) as unknown as Array<Record<string, unknown>>,
+        moneyRequests: Array.from(this.moneyRequestsMap.values())
+          .filter((r) => !String(r.id).startsWith("demo_req_"))
+          .map((r) => ({ ...r })) as unknown as Array<Record<string, unknown>>,
         payoutAccounts: Array.from(this.payoutAccountsMap.values()).map((a) => ({ ...a })) as unknown as Array<Record<string, unknown>>,
         sendMoneyTransactions: Array.from(this.sendMoneyTransactionsMap.values())
           .filter((t) => !DEMO_SEND_MONEY_REFERENCES.has(t.reference))
@@ -304,7 +312,7 @@ export class MemStorage implements IStorage {
           sendMoney: this.sendMoneySequence,
         },
       }));
-    }).catch(() => { /* persistence is best-effort in dev */ });
+    }).catch(() => { /* persistence is best-effort */ });
   }
   private users: Map<string, User>;
   private promoCodes: Map<string, PromoCode>;
@@ -371,11 +379,16 @@ export class MemStorage implements IStorage {
     this.sendMoneySequence = monotonicSendMoneyFloor();
     this.sendMoneySequenceMonth = currentSendMoneyUtcMonth();
 
-    // Seed Demo User (promo codes live in Mito Admin, not here)
+    // Seed Demo User (promo codes live in Mito Admin, not here).
+    // Transactional dummy records (campaigns, send-money txns, invoices) are NOT
+    // seeded in runtime — only real created records are maintained and persisted.
+    // Automated tests that explicitly need legacy fixtures can opt in via SEED_DEMO_DATA=1.
     this.seedDemoUser();
-    this.seedDemoCampaigns();
-    this.seedDemoSendMoneyTransactions();
-    this.seedDemoMoneyInTransactions();
+    if (process.env.SEED_DEMO_DATA === "1" || process.env.NODE_ENV === "test" || Boolean(process.env.VITEST)) {
+      this.seedDemoCampaigns();
+      this.seedDemoSendMoneyTransactions();
+      this.seedDemoMoneyInTransactions();
+    }
   }
 
   private seedDemoUser() {
@@ -501,92 +514,8 @@ export class MemStorage implements IStorage {
     };
     const yearMonthOf = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 
-    const demoRequests: Array<{
-      senderName: string; senderEmail: string; amountMinor: number; status: string;
-      createdDaysAgo: number; fundedDaysAgo?: number; paidOutDaysAgo?: number; cancelledDaysAgo?: number; failureReason?: string;
-    }> = [
-      { senderName: "Ngozi Okafor", senderEmail: "ngozi.okafor@example.com", amountMinor: 31000, status: "active", createdDaysAgo: 1 },
-      { senderName: "Tom Baker", senderEmail: "tom.baker@example.com", amountMinor: 9500, status: "payment_processing", createdDaysAgo: 2 },
-      { senderName: "Priya Nair", senderEmail: "priya.nair@example.com", amountMinor: 18000, status: "payout_pending", createdDaysAgo: 3, fundedDaysAgo: 3 },
-      { senderName: "Emily Clarke", senderEmail: "emily.clarke@example.com", amountMinor: 25000, status: "paid_out", createdDaysAgo: 5, fundedDaysAgo: 5, paidOutDaysAgo: 4 },
-      { senderName: "Daniel Osei", senderEmail: "daniel.osei@example.com", amountMinor: 42000, status: "paid_out", createdDaysAgo: 8, fundedDaysAgo: 8, paidOutDaysAgo: 7 },
-      { senderName: "Liam Smith", senderEmail: "liam.smith@example.com", amountMinor: 6000, status: "cancelled", createdDaysAgo: 10, cancelledDaysAgo: 9 },
-      { senderName: "Hannah Cole", senderEmail: "hannah.cole@example.com", amountMinor: 15000, status: "failed", createdDaysAgo: 12, failureReason: "Payer bank declined the authorisation." },
-      { senderName: "Yusuf Bello", senderEmail: "yusuf.bello@example.com", amountMinor: 27500, status: "paid_out", createdDaysAgo: 15, fundedDaysAgo: 15, paidOutDaysAgo: 14 },
-    ];
-
-    demoRequests.forEach((r, i) => {
-      this.moneyRequestSequence += 1;
-      const createdAt = daysAgo(r.createdDaysAgo, i); // stagger hours for a stable sort order
-      const { token, tokenHash } = tokenPair();
-      const { token: emailToken, tokenHash: emailTokenHash } = tokenPair();
-      const feeMinor = Math.round(r.amountMinor * 0.03);
-      this.moneyRequestsMap.set(`demo_req_${i + 1}`, {
-        id: `demo_req_${i + 1}`,
-        requestNumber: formatDocumentNumber("RM", this.moneyRequestSequence, yearMonthOf(createdAt)),
-        requesterId: "user_123",
-        requesterName: "John Doe",
-        requesterCountry: "GB",
-        corridorId: "GB-GB-GBP",
-        senderCountry: "GB",
-        payInCurrency: "GBP",
-        payInAmountMinor: r.amountMinor,
-        payoutCurrency: "GBP",
-        feeMinor,
-        absorbFee: true,
-        payoutAmountMinor: r.amountMinor - feeMinor,
-        fxRate: "1",
-        fxRateIsIndicative: false,
-        fxMarkupApplied: "0.005",
-        payoutAccountId: "acc_demo_gbp",
-        payoutAccountMasked: maskAccountNumber("12345678"),
-        payoutAccountBankName: "Barclays Bank",
-        payoutAccountHolderName: "John Doe",
-        payoutAccountCountry: "GB",
-        senderType: "individual",
-        senderName: r.senderName,
-        senderEmail: r.senderEmail,
-        senderPhone: null,
-        senderDob: null,
-        purpose: "invoice_payment",
-        senderId: null,
-        payerSourceBankName: null,
-        payerSourceAccountMasked: null,
-        payerSourceOrigin: null,
-        promoCode: null,
-        promoBonusMinor: null,
-        reference: null,
-        status: r.status,
-        token,
-        tokenHash,
-        emailToken,
-        emailTokenHash,
-        recipientEmailMasked: maskEmail(r.senderEmail),
-        payerUserId: null,
-        payerName: null,
-        payerEmail: null,
-        payerEmailMasked: null,
-        activeSessionId: null,
-        sessionExpiresAt: null,
-        reservedAttemptId: null,
-        dueDate: null,
-        expiresAt: daysAgo(r.createdDaysAgo - 60),
-        expiryExtendedOnce: false,
-        viewedAt: r.status !== "active" ? createdAt : null,
-        paymentInitiatedAt: null,
-        fundedAt: r.fundedDaysAgo !== undefined ? daysAgo(r.fundedDaysAgo) : null,
-        payoutSubmittedAt: r.paidOutDaysAgo !== undefined ? daysAgo(r.paidOutDaysAgo, 1) : null,
-        paidOutAt: r.paidOutDaysAgo !== undefined ? daysAgo(r.paidOutDaysAgo) : null,
-        cancelledAt: r.cancelledDaysAgo !== undefined ? daysAgo(r.cancelledDaysAgo) : null,
-        failureReason: r.failureReason ?? null,
-        payinIntentId: null,
-        providerPaymentRef: null,
-        payoutProviderRef: null,
-        paymentMethod: r.fundedDaysAgo !== undefined ? "pay_by_bank" : null,
-        idempotencyKey: `demo-seed-req-${i + 1}`,
-        createdAt,
-      } satisfies MoneyRequest);
-    });
+    // Receive Money requests are NOT pre-seeded with fake dummy rows — only real
+    // user-created requests are maintained and persisted across restarts.
 
     const demoInvoices: Array<{
       clientFirst: string; clientLast: string; clientEmail: string; amount: string; status: string;

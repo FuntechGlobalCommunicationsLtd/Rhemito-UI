@@ -2046,6 +2046,8 @@ export async function savePayerProfileDetails(
 export async function payAsSignedInUser(
   request: MoneyRequest,
   userId: string,
+  token: string,
+  isEmailLink = false,
 ): Promise<{ request: MoneyRequest; session: { sessionId: string; expiresAt: string } }> {
   const user = await storage.getAuthUserById(userId);
   if (!user) throw new RequestError(401, "UNAUTHENTICATED", "Sign in to continue.");
@@ -2064,23 +2066,22 @@ export async function payAsSignedInUser(
       firstName: user.firstName,
       lastName: user.lastName,
       email: user.email,
-      phoneE164: user.phone ?? null,
+      phoneE164: user.mobileNumber ? `${user.mobileCode ?? ""}${user.mobileNumber}` : null,
       countryIso3: user.country ?? null,
     } satisfies PayerProfileSnapshot),
   });
 
   const started = await startPayerSession({
-    requestId: request.id,
-    payerUserId: user.id,
-    payerEmail: user.email,
-    payerName: fullName,
+    token,
+    isEmailLink,
+    userId: user.id,
   });
   const refreshed = (await storage.getMoneyRequestById(request.id)) || request;
   return {
     request: refreshed,
     session: {
       sessionId: started.sessionId,
-      expiresAt: started.expiresAt.toISOString(),
+      expiresAt: started.sessionExpiresAt,
     },
   };
 }
@@ -2205,7 +2206,7 @@ export async function getAdminReceiveMoneyDetail(idOrRef: string): Promise<Admin
     platform: "RHEMITO_WEB",
     receiverName: req.requesterName,
     receiverEmail: requester?.email ?? null,
-    receiverPhone: requester?.phone ?? null,
+    receiverPhone: requester?.mobileNumber ? `${requester.mobileCode ?? ""}${requester.mobileNumber}` : null,
     receiverUserId: req.requesterId,
     payerEmail: req.payerEmail ?? req.senderEmail ?? null,
     payerPhoneE164: payerProfile?.phoneE164 ?? req.senderPhone ?? null,

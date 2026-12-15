@@ -1128,9 +1128,9 @@ export function registerRequestMoneyRoutes(app: Express): void {
         return res.status(401).json({ error: { code: "UNAUTHENTICATED", message: "Sign in to continue as a Rhemito user." } });
       }
       const token = isEmailLink ? req.params.emailToken : req.params.token;
-      const found = await getRequestByTokenOrEmailToken(token);
+      const found = await getRequestByTokenOrEmailToken(token, isEmailLink);
       if (!found) return res.status(404).json({ error: { code: "NOT_FOUND", message: "Payment link not found." } });
-      const { request, session } = await payAsSignedInUser(found.request, userId);
+      const { request, session } = await payAsSignedInUser(found, userId, token, isEmailLink);
       const user = await storage.getAuthUserById(userId);
       res.json({
         data: {
@@ -1149,9 +1149,9 @@ export function registerRequestMoneyRoutes(app: Express): void {
   const handlePayerDetails = async (req: Request, res: Response, isEmailLink: boolean) => {
     try {
       const token = isEmailLink ? req.params.emailToken : req.params.token;
-      const found = await getRequestByTokenOrEmailToken(token);
+      const found = await getRequestByTokenOrEmailToken(token, isEmailLink);
       if (!found) return res.status(404).json({ error: { code: "NOT_FOUND", message: "Payment link not found." } });
-      const updated = await savePayerProfileDetails(found.request, req.body ?? {});
+      const updated = await savePayerProfileDetails(found, req.body ?? {});
       res.json({
         data: {
           request: toPublicRequestJSON(updated, isEmailLink, req.session?.userId),
@@ -1167,18 +1167,18 @@ export function registerRequestMoneyRoutes(app: Express): void {
   // Optional guest payer password creation (mirrors ReceiveMoney/SetPassword — local DB only)
   app.post("/api/public/requests/:token/set-password", async (req, res) => {
     try {
-      const found = await getRequestByTokenOrEmailToken(req.params.token);
+      const found = await getRequestByTokenOrEmailToken(req.params.token, false);
       if (!found) return res.status(404).json({ error: { code: "NOT_FOUND", message: "Payment link not found." } });
       const password = String(req.body?.password ?? "");
       if (password.length < 8) {
         return res.status(400).json({ error: { code: "VALIDATION_ERROR", message: "Password must be at least 8 characters." } });
       }
-      const email = found.request.payerEmail || found.request.senderEmail;
+      const email = found.payerEmail || found.senderEmail;
       if (email) {
         const existing = await storage.getAuthUserByEmail(email.toLowerCase());
         if (existing) {
           const passwordHash = await bcrypt.hash(password, 10);
-          await storage.updateAuthUser(existing.id, { passwordHash });
+          await storage.updateAuthUserPassword(existing.email, passwordHash);
         }
       }
       res.json({ data: { saved: true } });
