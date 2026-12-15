@@ -1903,11 +1903,17 @@ export async function fetchRequestEarnQuote(
   };
   if (!cur || !(value > 0)) return empty;
 
-  const base = (process.env.BONUS_SERVICE_URL || process.env.PROMO_SERVICE_URL || "http://localhost:5050").replace(/\/+$/, "");
+  const base = (
+    process.env.BONUS_SERVICE_URL ||
+    process.env.PROMO_SERVICE_URL ||
+    process.env.MITO_API_URL ||
+    "http://localhost:5050"
+  ).replace(/\/+$/, "");
+  const timeoutMs = Number(process.env.MITO_API_TIMEOUT_MS ?? 5000);
   try {
     const res = await fetch(`${base}/api/bonus-schemes`, {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(2500),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return empty;
     const json = (await res.json()) as { data?: any[]; schemes?: any[] } | any[];
