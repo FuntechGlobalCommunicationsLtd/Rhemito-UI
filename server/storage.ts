@@ -18,6 +18,7 @@ import {
   type LedgerEntry,
   type WebhookEvent,
   type EmailDelivery,
+  type SavedSenderRecord,
   DEMO_PAYER_CREDENTIALS,
 } from "@shared/schema";
 import {
@@ -172,6 +173,16 @@ export interface IStorage {
     patch: Partial<Omit<SendMoneyTransaction, "id">>,
   ): Promise<SendMoneyTransaction | undefined>;
   nextSendMoneySequence(): Promise<number>;
+
+  // Saved Senders (requester-owned sender directory for Receive Money mapping)
+  listSavedSenders(ownerId: string): Promise<SavedSenderRecord[]>;
+  getSavedSenderById(id: string): Promise<SavedSenderRecord | undefined>;
+  createSavedSender(sender: SavedSenderRecord): Promise<SavedSenderRecord>;
+  updateSavedSender(
+    id: string,
+    patch: Partial<Omit<SavedSenderRecord, "id" | "ownerId">>,
+  ): Promise<SavedSenderRecord | undefined>;
+  deleteSavedSender(id: string): Promise<boolean>;
 }
 
 const DEMO_SEND_MONEY_REFERENCES = new Set(["22502784", "22502785", "22502786", "22502787"]);
@@ -213,6 +224,7 @@ export class MemStorage implements IStorage {
     payoutAccounts: any[] = [],
     sequences: { invoice?: number; moneyRequest?: number; sendMoney?: number } = {},
     sendMoneyTransactions: any[] = [],
+    savedSenders: any[] = [],
   ): void {
     // Demo seeds are re-created at boot with current credentials — never let a
     // stale dev snapshot resurrect old demo accounts over them.
@@ -270,6 +282,10 @@ export class MemStorage implements IStorage {
       if (!tx?.id || String(tx.id).startsWith("demo_txn_") || DEMO_SEND_MONEY_REFERENCES.has(String(tx.reference ?? ""))) continue;
       this.sendMoneyTransactionsMap.set(tx.id, tx as SendMoneyTransaction);
     }
+    for (const s of savedSenders) {
+      if (!s?.id || !s?.ownerId) continue;
+      this.savedSendersMap.set(s.id, s as SavedSenderRecord);
+    }
     // Numbering continues past everything the snapshot ever issued (and never below the monotonic intra-month floor).
     this.invoiceSequence = Math.max(this.invoiceSequence, sequences.invoice ?? 0);
     this.moneyRequestSequence = Math.max(this.moneyRequestSequence, sequences.moneyRequest ?? 0);
@@ -306,6 +322,8 @@ export class MemStorage implements IStorage {
         sendMoneyTransactions: Array.from(this.sendMoneyTransactionsMap.values())
           .filter((t) => !DEMO_SEND_MONEY_REFERENCES.has(t.reference))
           .map((t) => ({ ...t })) as unknown as Array<Record<string, unknown>>,
+        savedSenders: Array.from(this.savedSendersMap.values())
+          .map((s) => ({ ...s })) as unknown as Array<Record<string, unknown>>,
         sequences: {
           invoice: this.invoiceSequence,
           moneyRequest: this.moneyRequestSequence,
@@ -350,6 +368,9 @@ export class MemStorage implements IStorage {
   private sendMoneySequence: number;
   private sendMoneySequenceMonth: string;
 
+  // Saved Senders
+  private savedSendersMap: Map<string, SavedSenderRecord>;
+
   constructor() {
     this.users = new Map();
     this.promoCodes = new Map();
@@ -378,6 +399,7 @@ export class MemStorage implements IStorage {
     this.sendMoneyTransactionsMap = new Map();
     this.sendMoneySequence = monotonicSendMoneyFloor();
     this.sendMoneySequenceMonth = currentSendMoneyUtcMonth();
+    this.savedSendersMap = new Map();
 
     // Seed Demo User (promo codes live in Mito Admin, not here).
     // Transactional dummy records (campaigns, send-money txns, invoices) are NOT
@@ -1437,6 +1459,42 @@ export class MemStorage implements IStorage {
     this.sendMoneySequence = Math.max(this.sendMoneySequence, monotonicSendMoneyFloor()) + 1;
     this.persistDevSnapshot();
     return this.sendMoneySequence;
+  }
+
+  // ─── Saved Senders ───────────────────────────────────────────────
+
+  async listSavedSenders(ownerId: string): Promise<SavedSenderRecord[]> {
+    return Array.from(this.savedSendersMap.values())
+      .filter((s) => s.ownerId === ownerId)
+      .sort((a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0));
+  }
+
+  async getSavedSenderById(id: string): Promise<SavedSenderRecord | undefined> {
+    return this.savedSendersMap.get(id);
+  }
+
+  async createSavedSender(sender: SavedSenderRecord): Promise<SavedSenderRecord> {
+    this.savedSendersMap.set(sender.id, sender);
+    this.persistDevSnapshot();
+    return sender;
+  }
+
+  async updateSavedSender(
+    id: string,
+    patch: Partial<Omit<SavedSenderRecord, "id" | "ownerId">>,
+  ): Promise<SavedSenderRecord | undefined> {
+    const existing = this.savedSendersMap.get(id);
+    if (!existing) return undefined;
+    const updated = { ...existing, ...patch, id, ownerId: existing.ownerId };
+    this.savedSendersMap.set(id, updated);
+    this.persistDevSnapshot();
+    return updated;
+  }
+
+  async deleteSavedSender(id: string): Promise<boolean> {
+    const deleted = this.savedSendersMap.delete(id);
+    if (deleted) this.persistDevSnapshot();
+    return deleted;
   }
 }
 

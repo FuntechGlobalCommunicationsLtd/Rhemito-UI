@@ -29,6 +29,7 @@ import { SendMoneyReceiptDialog } from "@/components/transactions/SendMoneyRecei
 import type { SendMoneyTransactionView } from "@shared/sendMoney";
 import { CancelMoneyRequestDialog } from "@/components/transactions/CancelMoneyRequestDialog";
 import { MoneyRequestDetailsDialog } from "@/components/transactions/MoneyRequestDetailsDialog";
+import { MapSenderModal } from "@/components/transactions/MapSenderModal";
 import { CancelInvoiceDialog } from "@/components/invoices/CancelInvoiceDialog";
 import { cancelRequest, getRequests, resendEmail, type MoneyRequestView } from "@/lib/requests";
 import { invoiceListUrl, resendInvoiceNotificationRequest, type InvoiceListItem, type InvoiceListResponse } from "@/lib/invoices";
@@ -410,6 +411,7 @@ interface UnifiedRowProps {
   row: UnifiedTransactionRow;
   onView: (href: string) => void;
   onRequestDetails: (req: MoneyRequestView) => void;
+  onRequestMapSender?: (req: MoneyRequestView) => void;
   onRequestResend: (req: MoneyRequestView) => void;
   onRequestCopyLink: (req: MoneyRequestView) => void;
   onRequestCancel: (req: MoneyRequestView) => void;
@@ -422,6 +424,7 @@ function UnifiedRow({
   row,
   onView,
   onRequestDetails,
+  onRequestMapSender,
   onRequestResend,
   onRequestCopyLink,
   onRequestCancel,
@@ -476,14 +479,25 @@ function UnifiedRow({
       </TableCell>
       <TableCell className="text-center py-4 px-8 sm:px-10">
         <div className="relative inline-flex items-center justify-center">
-          <Button
-            size="sm"
-            className="bg-blue-600 hover:bg-blue-700 text-white h-8 w-[88px] px-0 text-xs font-medium rounded-full shadow-2xs transition-all active:scale-95"
-            data-testid={`button-view-${row.ref}`}
-            onClick={() => (req ? onRequestDetails(req) : onView(row.viewHref))}
-          >
-            View
-          </Button>
+          {req?.status === "awaiting_sender_mapping" && onRequestMapSender ? (
+            <Button
+              size="sm"
+              className="bg-amber-600 hover:bg-amber-700 text-white h-8 px-3 text-xs font-medium rounded-full shadow-2xs transition-all active:scale-95 whitespace-nowrap"
+              data-testid={`button-map-sender-${row.ref}`}
+              onClick={() => onRequestMapSender(req)}
+            >
+              Map Sender
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              className="bg-blue-600 hover:bg-blue-700 text-white h-8 w-[88px] px-0 text-xs font-medium rounded-full shadow-2xs transition-all active:scale-95"
+              data-testid={`button-view-${row.ref}`}
+              onClick={() => (req ? onRequestDetails(req) : onView(row.viewHref))}
+            >
+              View
+            </Button>
+          )}
           {((req && (moneyRequestAwaiting(req.status) || moneyRequestLinkShareable(req.status))) ||
             (invoice && (invoiceActionable(invoice.status) || invoice.status === "expired"))) && (
             <div className="absolute left-full ml-1.5 flex items-center">
@@ -719,6 +733,7 @@ function MobileUnifiedCard({
   row,
   onView,
   onRequestDetails,
+  onRequestMapSender,
   onRequestResend,
   onRequestCopyLink,
   onRequestCancel,
@@ -884,6 +899,7 @@ export default function Transactions() {
 
   const [cancelTarget, setCancelTarget] = useState<TransactionDetails | null>(null);
   const [requestDetails, setRequestDetails] = useState<MoneyRequestView | null>(null);
+  const [requestToMap, setRequestToMap] = useState<MoneyRequestView | null>(null);
   const [receiptTx, setReceiptTx] = useState<SendMoneyTx | null>(null);
   const [requestToCancel, setRequestToCancel] = useState<MoneyRequestView | null>(null);
   const [invoiceToCancel, setInvoiceToCancel] = useState<InvoiceListItem | null>(null);
@@ -1092,6 +1108,11 @@ export default function Transactions() {
         onCopyPaymentLink={handleCopyRequestLink}
         onCancelRequest={handleRequestCancel}
       />
+      <MapSenderModal
+        request={requestToMap}
+        open={requestToMap !== null}
+        onOpenChange={(open) => { if (!open) setRequestToMap(null); }}
+      />
       <CancelMoneyRequestDialog
         request={requestToCancel}
         open={requestToCancel !== null}
@@ -1228,6 +1249,7 @@ export default function Transactions() {
                               row={row.row}
                               onView={setLocation}
                               onRequestDetails={setRequestDetails}
+                              onRequestMapSender={setRequestToMap}
                               onRequestResend={handleResendRequestEmail}
                               onRequestCopyLink={handleCopyRequestLink}
                               onRequestCancel={handleRequestCancel}

@@ -775,6 +775,7 @@ export const REQUEST_STATUSES = [
   "payment_processing",
   "payment_pending",
   "funded",
+  "awaiting_sender_mapping",
   "payout_pending",
   "paid_out",
   "failed",
@@ -903,8 +904,40 @@ export const moneyRequests = pgTable("money_requests", {
   tun: text("tun"),
   payerAddressJson: text("payer_address_json"),
   pendingReviewReason: text("pending_review_reason"),
+  // Payment-to-Sender mapping additive fields (non-breaking)
+  mappingStatus: text("mapping_status"), // auto_mapped | mapped | unmapped | mismatch | not_applicable
+  mappedSenderId: text("mapped_sender_id"),
+  mappedSenderSnapshotJson: text("mapped_sender_snapshot_json"),
+  mappedAt: timestamp("mapped_at"),
+  mappingMatchScore: bigint("mapping_match_score", { mode: "number" }),
+  mappingReason: text("mapping_reason"),
   createdAt: timestamp("created_at").defaultNow(),
 });
+
+export interface SavedSenderRecord {
+  id: string;
+  ownerId: string;
+  senderType: "individual" | "business";
+  firstName: string;
+  middleName: string;
+  lastName: string;
+  businessName: string;
+  email: string;
+  countryCode: string;
+  phone: string;
+  dob: string;
+  country: string;
+  currency: string;
+  relationship: string;
+  bankName: string;
+  accountNumber: string;
+  sortCode: string;
+  iban: string;
+  swift: string;
+  narration: string;
+  serviceType: string;
+  createdAt: Date;
+}
 
 export type MoneyRequest = typeof moneyRequests.$inferSelect;
 

@@ -45,7 +45,7 @@ export function CancelMoneyRequestDialog({ request, open, onOpenChange, onConfir
             </div>
             <div className="flex justify-between">
               <span className="text-muted-foreground">Sender:</span>
-              <span className="font-medium text-slate-800">{request.senderName}</span>
+              <span className="font-medium text-slate-800">{request.payerName || request.senderName || request.payerEmailMasked || request.senderEmail || "Any payer"}</span>
             </div>
             <div className="flex justify-between">
               <span className="text-muted-foreground">Amount:</span>

@@ -2189,6 +2189,7 @@ export function registerSendMoneyRoutes(app: Express): void {
           "payment_processing",
           "payment_pending",
           "funded",
+          "awaiting_sender_mapping",
           "payout_pending",
           "paid_out",
           "failed",
@@ -2198,7 +2199,7 @@ export function registerSendMoneyRoutes(app: Express): void {
       for (const r of payerRequests) {
         const st = effectiveStatus(r);
         const mappedStatus =
-          st === "funded" || st === "payout_pending" || st === "paid_out"
+          st === "funded" || st === "awaiting_sender_mapping" || st === "payout_pending" || st === "paid_out"
             ? "completed"
             : st === "failed"
               ? "failed"

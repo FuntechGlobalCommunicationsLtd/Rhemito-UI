@@ -7,6 +7,8 @@ import type { InvoiceExpiry, PaymentPurpose } from "@shared/schema";
 import type {
   AmountLockMode,
   InvoiceLineItem,
+  MappedSenderSnapshot,
+  PayerMappingStatus,
   PayerProfileSnapshot,
   ReceiveMoneyInvoiceSnapshot,
   RequestEarnQuote,
@@ -99,6 +101,13 @@ export interface MoneyRequestView {
   tun?: string | null;
   pendingReviewReason?: string | null;
   payerProfile?: PayerProfileSnapshot | null;
+  mappingStatus?: PayerMappingStatus | null;
+  mappedSenderId?: string | null;
+  mappedSenderSnapshot?: MappedSenderSnapshot | null;
+  mappedAt?: string | null;
+  mappingMatchScore?: number | null;
+  mappingReason?: string | null;
+  mappingEscalated?: boolean;
 }
 
 export interface PayerSavedBankAccount {
@@ -702,6 +711,95 @@ export async function setPayerPassword(token: string, password: string): Promise
   const json = await res.json().catch(() => null);
   if (!res.ok) {
     throw new Error(json?.error?.message ?? "Could not save password.");
+  }
+  return json.data;
+}
+
+// ─── Payment-to-Sender Mapping API ──────────────────────────────────────────
+
+export interface MappingCandidateSender {
+  sender: {
+    id: string;
+    senderType: "individual" | "business";
+    displayName: string;
+    firstName: string;
+    middleName: string;
+    lastName: string;
+    businessName: string;
+    email: string;
+    country: string;
+    currency: string;
+    relationship: string;
+    bankName: string;
+    accountNumberMasked: string;
+  };
+  matchScore: number;
+  matched: boolean;
+  exact: boolean;
+  mismatchReason: string | null;
+}
+
+export interface MappingCandidatesResponse {
+  request: MoneyRequestView;
+  actualPayer: {
+    senderType: "individual" | "business";
+    displayName: string;
+    firstName?: string;
+    lastName?: string;
+    businessName?: string;
+    email?: string | null;
+  };
+  minMatchPercent: number;
+  matchingSenders: MappingCandidateSender[];
+  otherSenders: MappingCandidateSender[];
+  escalated: boolean;
+}
+
+export async function getRequestMappingCandidates(requestId: string): Promise<MappingCandidatesResponse> {
+  const res = await fetch(`/api/request-money/requests/${encodeURIComponent(requestId)}/mapping-candidates`, {
+    credentials: "include",
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(json?.error?.message ?? "Could not load sender mapping candidates.");
+  }
+  return json.data;
+}
+
+export async function mapRequestToSender(
+  requestId: string,
+  payload: {
+    senderId?: string;
+    newSender?: {
+      senderType: "individual" | "business";
+      firstName?: string;
+      middleName?: string;
+      lastName?: string;
+      businessName?: string;
+      email: string;
+      country: string;
+      currency: string;
+      relationship: string;
+      phone?: string;
+      bankName?: string;
+      accountNumber?: string;
+    };
+  },
+): Promise<{
+  request: MoneyRequestView;
+  mappedSender: MappedSenderSnapshot;
+  matchScore: number;
+  payoutReleased: boolean;
+}> {
+  const res = await fetch(`/api/request-money/requests/${encodeURIComponent(requestId)}/map-sender`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify(payload),
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(json?.error?.message ?? "Could not map sender to this payment.");
   }
   return json.data;
 }

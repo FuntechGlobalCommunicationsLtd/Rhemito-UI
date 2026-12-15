@@ -28,6 +28,17 @@ import {
 import { postFundingEntries, postPayoutEntry, payoutTotalMinor } from "./walletService";
 import { dispatchNotification } from "./notificationService";
 import { onMoneyRequestPaid, onMoneyRequestRefunded } from "./rewardsService";
+import {
+  MAPPING_MIN_MATCH_PERCENT,
+  computePayerNameMatch,
+  evaluatePayerMappingOnFunded,
+  isMappingEscalated,
+  senderDisplayName,
+  toMappedSenderSnapshot,
+  type PayerIdentity,
+} from "./payerMapping";
+import type { SavedSenderRecord } from "@shared/schema";
+import type { MappedSenderSnapshot, PayerMappingStatus } from "@shared/receiveMoneyStaging";
 import * as promo from "./promo";
 import { findCorridor, validateCorridor, type CorridorConfig } from "./corridors";
 import {
@@ -389,6 +400,12 @@ export async function createMoneyRequest(params: {
     tun: null,
     payerAddressJson: null,
     pendingReviewReason: null,
+    mappingStatus: null,
+    mappedSenderId: null,
+    mappedSenderSnapshotJson: null,
+    mappedAt: null,
+    mappingMatchScore: null,
+    mappingReason: null,
     createdAt: now,
   };
 
@@ -1032,7 +1049,7 @@ export function toPublicRequestJSON(
   const now = new Date();
   const effective = effectiveStatus(request, now);
   const senderPaysMinor = senderPaysMinorOf(request.payInAmountMinor, request.feeMinor, request.absorbFee);
-  const isPaidStatus = ["funded", "payout_pending", "paid_out"].includes(effective);
+  const isPaidStatus = ["funded", "awaiting_sender_mapping", "payout_pending", "paid_out"].includes(effective);
   const isProcessingStatus = ["authorisation_in_progress", "payment_processing", "payment_pending"].includes(effective);
   const isPaidByCurrentUser =
     isPaidStatus && Boolean(currentUserId && request.payerUserId && request.payerUserId === currentUserId);
@@ -1157,7 +1174,7 @@ export async function startPayerSession(params: {
   if (!request) throw new RequestError(404, "NOT_FOUND", "This payment link is not valid.");
 
   const status = effectiveStatus(request);
-  if (status === "paid_out" || status === "funded" || status === "payout_pending") {
+  if (status === "paid_out" || status === "funded" || status === "awaiting_sender_mapping" || status === "payout_pending") {
     throw new RequestError(409, "ALREADY_PAID", ALREADY_PAID_MESSAGE);
   }
   if (status === "cancelled") {
@@ -1248,7 +1265,7 @@ export async function createPayinIntent(params: {
   if (!request) throw new RequestError(404, "NOT_FOUND", "This payment link is not valid.");
 
   const status = effectiveStatus(request);
-  if (status === "paid_out" || status === "funded" || status === "payout_pending") {
+  if (status === "paid_out" || status === "funded" || status === "awaiting_sender_mapping" || status === "payout_pending") {
     throw new RequestError(409, "ALREADY_PAID", ALREADY_PAID_MESSAGE);
   }
   if (status === "cancelled") {
@@ -1301,7 +1318,7 @@ export async function createPayinIntent(params: {
   if (!reserved) {
     const latest = await storage.getMoneyRequestById(request.id);
     const latestStatus = latest ? effectiveStatus(latest) : status;
-    if (latestStatus === "paid_out" || latestStatus === "funded" || latestStatus === "payout_pending") {
+    if (latestStatus === "paid_out" || latestStatus === "funded" || latestStatus === "awaiting_sender_mapping" || latestStatus === "payout_pending") {
       throw new RequestError(409, "ALREADY_PAID", ALREADY_PAID_MESSAGE);
     }
     throw new RequestError(409, "PAYMENT_IN_PROGRESS", PAYMENT_IN_PROGRESS_MESSAGE);
@@ -1441,7 +1458,7 @@ export async function requestNewPaymentLink(
   const request = await getRequestByTokenOrEmailToken(token, isEmailLink);
   if (!request) throw new RequestError(404, "NOT_FOUND", "This payment link is not valid.");
 
-  if (request.status === "paid_out" || request.status === "funded" || request.status === "payout_pending") {
+  if (request.status === "paid_out" || request.status === "funded" || request.status === "awaiting_sender_mapping" || request.status === "payout_pending") {
     throw new RequestError(409, "ALREADY_PAID", "This request has already been paid.");
   }
   if (request.status === "cancelled") {
@@ -1615,37 +1632,55 @@ export async function processPayinWebhook(rawBody: Buffer, signature: string): P
       currency: request.payInCurrency,
     });
 
-    // Payout eligibility passed (single-tier prototype): submit to the payout provider.
-    const payout = await devPayoutProvider.submitPayout({
-      requestNumber: request.requestNumber,
-      amountMinor: payoutTotalMinor(request),
-      currency: request.payoutCurrency,
-      maskedAccount: request.payoutAccountMasked,
-    });
-    await storage.updateMoneyRequest(request.id, {
-      status: "payout_pending",
-      payoutSubmittedAt: new Date(),
-      payoutProviderRef: payout.payoutRef,
-    });
+    // Evaluate Payment-to-Sender Mapping (Scenarios 1–20) before releasing payout.
+    const actualPayer = await resolveActualPayerIdentity(request);
+    const savedSenders = await storage.listSavedSenders(request.requesterId);
+    const mappingDecision = evaluatePayerMappingOnFunded(request, actualPayer, savedSenders);
 
-    // Development stub: simulate the bank's settlement webhook through the
-    // same signed boundary. A real provider calls /api/webhooks/payout.
-    const settlement: PayinWebhookEvent = {
-      eventId: `payoutsettle_${payout.payoutRef}`,
-      type: "payout.succeeded",
-      intentId: payout.payoutRef,
-      requestNumber: request.requestNumber,
-      amountMinor: payoutTotalMinor(request),
-      currency: request.payoutCurrency,
-      providerPaymentRef: payout.payoutRef,
-    };
-    const settlementBody = Buffer.from(JSON.stringify(settlement), "utf8");
-    const settlementSignature = signWebhookPayload(settlementBody);
-    setTimeout(() => {
-      void processPayoutWebhook(settlementBody, settlementSignature).catch((err) =>
-        console.error("[requestService] simulated payout webhook failed:", err),
-      );
-    }, serverConfig.devProvider.payoutSettlementDelayMs);
+    if (mappingDecision.autoMap && mappingDecision.snapshot) {
+      const mappedAt = new Date();
+      const mappedReq = (await storage.updateMoneyRequest(request.id, {
+        mappingStatus: "auto_mapped",
+        mappedSenderId: mappingDecision.matchedSender?.id ?? mappingDecision.snapshot.id,
+        mappedSenderSnapshotJson: JSON.stringify(mappingDecision.snapshot),
+        mappedAt,
+        mappingMatchScore: mappingDecision.matchScore,
+        mappingReason: mappingDecision.reason,
+        pendingReviewReason: null,
+      })) ?? request;
+      await submitPayoutForFundedRequest(mappedReq);
+    } else {
+      // Payout Gate (Scenario 13 Option 1): hold funds until Requester maps to a >=60% matching sender.
+      await storage.updateMoneyRequest(request.id, {
+        status: "awaiting_sender_mapping",
+        stagingStatus: "PENDING_REVIEW",
+        pendingReviewReason: mappingDecision.reason,
+        mappingStatus: mappingDecision.mappingStatus,
+        mappingMatchScore: mappingDecision.matchScore,
+        mappingReason: mappingDecision.reason,
+      });
+      if (requester?.email) {
+        await sendLifecycleEmail(
+          request,
+          requester.email,
+          `Action required: Map sender to release payout (${request.requestNumber})`,
+          `We received ${fromMinorUnits(request.payInAmountMinor, request.payInCurrency)} ${request.payInCurrency} from ${actualPayer.displayName}. Please map this payment to a matching sender in your Rhemito dashboard to release the payout.`,
+          `${request.id}:requester:awaiting_mapping`,
+        );
+      }
+      await dispatchNotification({
+        userId: request.requesterId,
+        type: "document_required",
+        data: {
+          txnId: request.requestNumber,
+          requestNumber: request.requestNumber,
+          payerName: actualPayer.displayName,
+          amount: fromMinorUnits(request.payInAmountMinor, request.payInCurrency),
+          currency: request.payInCurrency,
+          action: "map_sender",
+        },
+      });
+    }
   } else if (event.type === "payment.failed" || event.type === "payment.cancelled") {
     if (["authorisation_in_progress", "payment_processing", "payment_pending"].includes(request.status)) {
       if (request.payinIntentId !== event.intentId) return { accepted: true };
@@ -1680,7 +1715,7 @@ export async function processPayinWebhook(rawBody: Buffer, signature: string): P
   } else if (event.type === "payment.refunded") {
     // Money that was received is being returned to the payer: the request is no longer a completed payment,
     // and any Request Money bonus it earned is taken back.
-    if (["funded", "payout_pending", "paid_out"].includes(request.status) && request.providerPaymentRef === event.providerPaymentRef) {
+    if (["funded", "awaiting_sender_mapping", "payout_pending", "paid_out"].includes(request.status) && request.providerPaymentRef === event.providerPaymentRef) {
       await storage.updateMoneyRequest(request.id, { status: "refunded", failureReason: "Payment refunded to the payer." });
       promo.onRequestStatus(request, "REFUNDED");
       void onMoneyRequestRefunded(request.requesterId, request.requestNumber);
@@ -1853,6 +1888,14 @@ export function toRequestJSON(request: MoneyRequest) {
     tun: request.tun ?? request.providerPaymentRef ?? null,
     pendingReviewReason: request.pendingReviewReason ?? null,
     payerProfile: safeJsonParse<PayerProfileSnapshot>(request.payerAddressJson),
+    // Additive Payment-to-Sender mapping fields
+    mappingStatus: (request.mappingStatus as PayerMappingStatus | null) ?? null,
+    mappedSenderId: request.mappedSenderId ?? null,
+    mappedSenderSnapshot: safeJsonParse<MappedSenderSnapshot>(request.mappedSenderSnapshotJson),
+    mappedAt: request.mappedAt?.toISOString() ?? null,
+    mappingMatchScore: request.mappingMatchScore ?? null,
+    mappingReason: request.mappingReason ?? null,
+    mappingEscalated: isMappingEscalated(request),
   };
 }
 
@@ -2128,6 +2171,9 @@ export async function listAdminReceiveMoney(params: {
       amount: amountNum,
       currency: r.payInCurrency,
       description: r.reference ?? r.purpose ?? null,
+      mappingStatus: (r.mappingStatus as PayerMappingStatus | null) ?? null,
+      mappedSenderName: safeJsonParse<MappedSenderSnapshot>(r.mappedSenderSnapshotJson)?.displayName ?? null,
+      mappingMatchScore: r.mappingMatchScore ?? null,
     };
   });
 
@@ -2227,6 +2273,14 @@ export async function getAdminReceiveMoneyDetail(idOrRef: string): Promise<Admin
     amount: amountNum,
     currency: req.payInCurrency,
     description: req.reference ?? req.purpose ?? null,
+    mappingStatus: (req.mappingStatus as PayerMappingStatus | null) ?? null,
+    mappedSenderId: req.mappedSenderId ?? null,
+    mappedSenderName: safeJsonParse<MappedSenderSnapshot>(req.mappedSenderSnapshotJson)?.displayName ?? null,
+    mappedSenderSnapshot: safeJsonParse<MappedSenderSnapshot>(req.mappedSenderSnapshotJson),
+    mappedAt: req.mappedAt?.toISOString() ?? null,
+    mappingMatchScore: req.mappingMatchScore ?? null,
+    mappingReason: req.mappingReason ?? null,
+    mappingEscalated: isMappingEscalated(req),
     invoice: snap ?? {
       source: "RHEMITO_WEB",
       lockMode: (req.lockMode as "receive" | "send") || "receive",
@@ -2249,6 +2303,272 @@ export async function getAdminReceiveMoneyDetail(idOrRef: string): Promise<Admin
       settlementIsInternational: req.payInCurrency !== req.payoutCurrency,
       items: [],
     },
+  };
+}
+
+// ─── Payment-to-Sender Mapping & Payout Release (Scenarios 1–20) ──────────────
+
+async function submitPayoutForFundedRequest(request: MoneyRequest): Promise<void> {
+  const payout = await devPayoutProvider.submitPayout({
+    requestNumber: request.requestNumber,
+    amountMinor: payoutTotalMinor(request),
+    currency: request.payoutCurrency,
+    maskedAccount: request.payoutAccountMasked,
+  });
+  await storage.updateMoneyRequest(request.id, {
+    status: "payout_pending",
+    stagingStatus: "PENDING_REVIEW",
+    payoutSubmittedAt: new Date(),
+    payoutProviderRef: payout.payoutRef,
+  });
+
+  // Development stub: simulate the bank's settlement webhook through the
+  // same signed boundary. A real provider calls /api/webhooks/payout.
+  const settlement: PayinWebhookEvent = {
+    eventId: `payoutsettle_${payout.payoutRef}`,
+    type: "payout.succeeded",
+    intentId: payout.payoutRef,
+    requestNumber: request.requestNumber,
+    amountMinor: payoutTotalMinor(request),
+    currency: request.payoutCurrency,
+    providerPaymentRef: payout.payoutRef,
+  };
+  const settlementBody = Buffer.from(JSON.stringify(settlement), "utf8");
+  const settlementSignature = signWebhookPayload(settlementBody);
+  setTimeout(() => {
+    void processPayoutWebhook(settlementBody, settlementSignature).catch((err) =>
+      console.error("[requestService] simulated payout webhook failed:", err),
+    );
+  }, serverConfig.devProvider.payoutSettlementDelayMs);
+}
+
+async function resolveActualPayerIdentity(request: MoneyRequest): Promise<PayerIdentity> {
+  const payerUser = request.payerUserId ? await storage.getAuthUserById(request.payerUserId) : undefined;
+  const payerProfile = safeJsonParse<PayerProfileSnapshot>(request.payerAddressJson);
+
+  if (payerUser) {
+    const senderType: "individual" | "business" =
+      payerUser.accountType === "business" ? "business" : "individual";
+    const displayName =
+      senderType === "business"
+        ? (payerUser.businessName || request.payerName || payerUser.email).trim()
+        : ([payerUser.firstName, payerUser.middleName, payerUser.lastName].filter(Boolean).join(" ") ||
+            request.payerName ||
+            payerUser.email).trim();
+    return {
+      senderType,
+      displayName,
+      firstName: payerUser.firstName ?? undefined,
+      lastName: payerUser.lastName ?? undefined,
+      businessName: payerUser.businessName ?? undefined,
+      email: payerUser.email,
+    };
+  }
+
+  const first = payerProfile?.firstName?.trim() || "";
+  const last = payerProfile?.lastName?.trim() || "";
+  const displayName = (request.payerName || [first, last].filter(Boolean).join(" ") || request.payerEmail || "Unknown Payer").trim();
+  return {
+    senderType: request.senderType === "business" ? "business" : "individual",
+    displayName,
+    firstName: first || displayName.split(" ")[0] || undefined,
+    lastName: last || displayName.split(" ").slice(1).join(" ") || undefined,
+    businessName: request.senderType === "business" ? displayName : undefined,
+    email: request.payerEmail ?? payerProfile?.email ?? null,
+  };
+}
+
+export async function getRequestMappingCandidates(userId: string, requestId: string) {
+  const request = await getOwnRequest(userId, requestId);
+  const effective = effectiveStatus(request);
+  if (["cancelled", "expired", "failed", "active", "viewed"].includes(effective)) {
+    throw new RequestError(400, "MAPPING_NOT_APPLICABLE", "Sender mapping is only available for funded or paid requests.");
+  }
+
+  const actualPayer = await resolveActualPayerIdentity(request);
+  const savedSenders = await storage.listSavedSenders(userId);
+
+  const scored = savedSenders.map((sender) => {
+    const match = computePayerNameMatch(actualPayer, {
+      senderType: sender.senderType,
+      displayName: senderDisplayName(sender),
+      firstName: sender.firstName,
+      lastName: sender.lastName,
+      businessName: sender.businessName,
+    });
+    return {
+      sender: {
+        ...sender,
+        displayName: senderDisplayName(sender),
+        accountNumberMasked: sender.accountNumber ? maskAccountNumber(sender.accountNumber) : "",
+        createdAt: sender.createdAt.toISOString(),
+      },
+      matchScore: match.score,
+      matched: match.matched,
+      exact: match.exact,
+      mismatchReason: match.reason ?? null,
+    };
+  });
+
+  const matchingSenders = scored
+    .filter((x) => x.matched)
+    .sort((a, b) => b.matchScore - a.matchScore);
+  const otherSenders = scored
+    .filter((x) => !x.matched)
+    .sort((a, b) => b.matchScore - a.matchScore);
+
+  return {
+    request: toRequestJSON(request),
+    actualPayer,
+    minMatchPercent: MAPPING_MIN_MATCH_PERCENT,
+    matchingSenders,
+    otherSenders,
+    escalated: isMappingEscalated(request),
+  };
+}
+
+export interface CreateAndMapSenderInput {
+  senderType: "individual" | "business";
+  firstName?: string;
+  middleName?: string;
+  lastName?: string;
+  businessName?: string;
+  email: string;
+  countryCode?: string;
+  phone?: string;
+  dob?: string;
+  country: string;
+  currency: string;
+  relationship: string;
+  bankName?: string;
+  accountNumber?: string;
+  sortCode?: string;
+  iban?: string;
+  swift?: string;
+  narration?: string;
+  serviceType?: string;
+}
+
+export async function mapRequestToSender(
+  userId: string,
+  requestId: string,
+  input: { senderId?: string; newSender?: CreateAndMapSenderInput },
+) {
+  const request = await getOwnRequest(userId, requestId);
+  const effective = effectiveStatus(request);
+  if (!["awaiting_sender_mapping", "funded", "payout_pending", "paid_out"].includes(effective)) {
+    throw new RequestError(400, "MAPPING_NOT_APPLICABLE", "Sender mapping is only allowed on funded or paid requests.");
+  }
+
+  const actualPayer = await resolveActualPayerIdentity(request);
+  let targetSender: SavedSenderRecord | undefined;
+
+  if (input.senderId) {
+    targetSender = await storage.getSavedSenderById(input.senderId);
+    if (!targetSender || targetSender.ownerId !== userId) {
+      throw new RequestError(404, "SENDER_NOT_FOUND", "Selected sender was not found in your Senders list.");
+    }
+  } else if (input.newSender) {
+    const ns = input.newSender;
+    const senderType: "individual" | "business" = ns.senderType === "business" ? "business" : "individual";
+    if (senderType === "business" && !ns.businessName?.trim()) {
+      throw new RequestError(400, "VALIDATION_ERROR", "Business name is required for a business sender.");
+    }
+    if (senderType === "individual" && (!ns.firstName?.trim() || !ns.lastName?.trim())) {
+      throw new RequestError(400, "VALIDATION_ERROR", "First name and last name are required.");
+    }
+    if (!ns.email?.trim()) {
+      throw new RequestError(400, "VALIDATION_ERROR", "Email address is required.");
+    }
+    if (!ns.country?.trim() || !ns.currency?.trim() || !ns.relationship?.trim()) {
+      throw new RequestError(400, "VALIDATION_ERROR", "Country, currency, and relationship are required.");
+    }
+
+    const candidateMatch = computePayerNameMatch(actualPayer, {
+      senderType,
+      displayName: senderType === "business" ? ns.businessName : `${ns.firstName} ${ns.lastName}`,
+      firstName: ns.firstName,
+      lastName: ns.lastName,
+      businessName: ns.businessName,
+    });
+    if (!candidateMatch.matched) {
+      throw new RequestError(
+        400,
+        "NAME_MISMATCH",
+        candidateMatch.reason === "TYPE_MISMATCH"
+          ? `Sender type must match the actual payer (${actualPayer.senderType}: "${actualPayer.displayName}").`
+          : `Sender name must match at least ${MAPPING_MIN_MATCH_PERCENT}% with the actual payer "${actualPayer.displayName}" (current match: ${candidateMatch.score}%).`,
+      );
+    }
+
+    targetSender = await storage.createSavedSender({
+      id: randomUUID(),
+      ownerId: userId,
+      senderType,
+      firstName: (ns.firstName ?? "").trim(),
+      middleName: (ns.middleName ?? "").trim(),
+      lastName: (ns.lastName ?? "").trim(),
+      businessName: (ns.businessName ?? "").trim(),
+      email: ns.email.trim().toLowerCase(),
+      countryCode: (ns.countryCode ?? "").trim(),
+      phone: (ns.phone ?? "").trim(),
+      dob: (ns.dob ?? "").trim(),
+      country: ns.country.trim(),
+      currency: ns.currency.trim().toUpperCase(),
+      relationship: ns.relationship.trim(),
+      bankName: (ns.bankName ?? "").trim(),
+      accountNumber: (ns.accountNumber ?? "").trim(),
+      sortCode: (ns.sortCode ?? "").trim(),
+      iban: (ns.iban ?? "").trim(),
+      swift: (ns.swift ?? "").trim(),
+      narration: (ns.narration ?? "").trim(),
+      serviceType: (ns.serviceType ?? "Bank Deposit").trim(),
+      createdAt: new Date(),
+    });
+  } else {
+    throw new RequestError(400, "VALIDATION_ERROR", "Provide either senderId or newSender.");
+  }
+
+  const match = computePayerNameMatch(actualPayer, {
+    senderType: targetSender.senderType,
+    displayName: senderDisplayName(targetSender),
+    firstName: targetSender.firstName,
+    lastName: targetSender.lastName,
+    businessName: targetSender.businessName,
+  });
+  if (!match.matched) {
+    throw new RequestError(
+      400,
+      "NAME_MISMATCH",
+      match.reason === "TYPE_MISMATCH"
+        ? `Selected sender type (${targetSender.senderType}) does not match the actual payer (${actualPayer.senderType}: "${actualPayer.displayName}").`
+        : `Selected sender "${senderDisplayName(targetSender)}" does not match actual payer "${actualPayer.displayName}" (${match.score}% match; minimum ${MAPPING_MIN_MATCH_PERCENT}% required).`,
+    );
+  }
+
+  const snapshot = toMappedSenderSnapshot(targetSender);
+  const wasHeld = request.status === "awaiting_sender_mapping";
+  const updated = (await storage.updateMoneyRequest(request.id, {
+    mappingStatus: "mapped",
+    mappedSenderId: targetSender.id,
+    mappedSenderSnapshotJson: JSON.stringify(snapshot),
+    mappedAt: new Date(),
+    mappingMatchScore: match.score,
+    mappingReason: wasHeld ? "MAPPED_BY_REQUESTER" : "REMAPPED_BY_REQUESTER",
+    pendingReviewReason: null,
+  })) ?? request;
+
+  // Release held payout immediately once mapped (Scenario 13 Option 1)
+  if (wasHeld) {
+    await submitPayoutForFundedRequest(updated);
+  }
+
+  const finalReq = (await storage.getMoneyRequestById(request.id)) ?? updated;
+  return {
+    request: toRequestJSON(finalReq),
+    mappedSender: snapshot,
+    matchScore: match.score,
+    payoutReleased: wasHeld,
   };
 }
 

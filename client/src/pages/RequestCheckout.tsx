@@ -1096,8 +1096,13 @@ export default function RequestCheckout() {
             <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 p-4 text-center space-y-1">
               <p className="text-xs uppercase tracking-wider text-emerald-800 font-semibold">Total Paid</p>
               <p className="text-3xl font-extrabold text-emerald-950 font-display">
-                {symbol}{request.amount} <span className="text-sm font-normal text-emerald-800">{request.currency}</span>
+                {symbol}{effectivePayAmount} <span className="text-sm font-normal text-emerald-800">{request.currency}</span>
               </p>
+              {payerDiscountAmt > 0 && (
+                <p className="text-xs text-emerald-700 font-medium">
+                  Includes {symbol}{payerDiscountAmt.toFixed(2)} payer discount (was {symbol}{request.amount})
+                </p>
+              )}
             </div>
 
             <div className="rounded-xl border border-border divide-y divide-border text-xs">

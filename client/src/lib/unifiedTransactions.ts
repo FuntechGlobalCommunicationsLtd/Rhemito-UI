@@ -78,6 +78,11 @@ const REQUEST_STATUS: Record<string, { label: string; pill: string; dot: string 
   payment_processing: { label: "Payment Processing", ...TL_AMBER },
   payment_pending: { label: "Payment Pending", ...TL_AMBER },
   funded: { label: "Funded", ...TL_AMBER },
+  awaiting_sender_mapping: {
+    label: "Awaiting Mapping",
+    pill: "bg-amber-50 text-amber-800 border-amber-200",
+    dot: "bg-amber-500",
+  },
   payout_pending: { label: "Paying Out", ...TL_AMBER },
   paid_out: { label: "Paid Out", ...TL_GREEN },
   failed: { label: "Failed", ...TL_RED },
@@ -136,8 +141,14 @@ export function fromMoneyRequest(req: MoneyRequestView): UnifiedTransactionRow {
     key: `receive_money-${req.requestNumber}`,
     type: "receive_money",
     ref: req.requestNumber,
-    name: req.senderName ?? "Any payer",
-    email: req.senderEmail ?? "",
+    name:
+      req.mappedSenderSnapshot?.displayName ||
+      req.payerName ||
+      req.senderName ||
+      req.payerEmailMasked ||
+      req.senderEmail ||
+      "Any payer",
+    email: req.mappedSenderSnapshot?.email || req.payerEmailMasked || req.senderEmail || "",
     service: "Money Request",
     dateLabel: toDisplayDate(req.createdAt).label,
     dateSort: toDisplayDate(req.createdAt).sort,

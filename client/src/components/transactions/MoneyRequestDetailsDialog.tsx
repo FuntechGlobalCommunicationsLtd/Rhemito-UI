@@ -5,8 +5,10 @@
  * plus its per-status actions (resend email, copy payment link, cancel).
  */
 
-import { Copy, Mail, XCircle } from "lucide-react";
+import { useState } from "react";
+import { AlertTriangle, CheckCircle2, Copy, Mail, UserCheck, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { MapSenderModal } from "@/components/transactions/MapSenderModal";
 import { CURRENCY_SYMBOLS } from "@shared/currencies";
 import { formatShortDate } from "@shared/invoice-logic";
 import type { MoneyRequestView } from "@/lib/requests";
@@ -47,9 +49,13 @@ export function MoneyRequestDetailsDialog({
   onCopyPaymentLink,
   onCancelRequest,
 }: MoneyRequestDetailsDialogProps) {
+  const [mapModalOpen, setMapModalOpen] = useState(false);
+
   if (!request) return null;
 
   const awaiting = moneyRequestAwaiting(request.status);
+  const needsMapping = request.status === "awaiting_sender_mapping";
+  const canRemap = ["payout_pending", "paid_out", "funded"].includes(request.status);
   const linkShareable = moneyRequestLinkShareable(request.status);
   const status = moneyRequestStatusInfo(request.status);
   const paySymbol = CURRENCY_SYMBOLS[request.payInCurrency] ?? "";
@@ -83,8 +89,12 @@ export function MoneyRequestDetailsDialog({
           <div className="rounded-xl border border-border divide-y divide-border text-sm">
             <DetailRow label="Sender">
               <span>
-                {request.senderName}
-                <span className="block text-xs font-normal text-muted-foreground">{request.senderEmail}</span>
+                {request.payerName || request.senderName || request.payerEmailMasked || request.senderEmail || "Any payer"}
+                {(request.payerEmailMasked || request.senderEmail) && (
+                  <span className="block text-xs font-normal text-muted-foreground">
+                    {request.payerEmailMasked || request.senderEmail}
+                  </span>
+                )}
               </span>
             </DetailRow>
             <DetailRow label="Sender Pays">
@@ -110,10 +120,58 @@ export function MoneyRequestDetailsDialog({
             <DetailRow label="Expires">
               {formatShortDate(request.expiresAt.slice(0, 10))}
             </DetailRow>
+            {(needsMapping || request.mappedSenderSnapshot || request.mappingStatus) && (
+              <DetailRow label="Sender Mapping">
+                {request.mappedSenderSnapshot ? (
+                  <span className="inline-flex flex-col items-end gap-0.5">
+                    <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {request.mappedSenderSnapshot.displayName}
+                      {request.mappingMatchScore != null ? ` (${request.mappingMatchScore}%)` : ""}
+                    </span>
+                    <span className="text-[11px] font-normal text-muted-foreground">
+                      {request.mappingStatus === "auto_mapped" ? "Auto-mapped" : "Mapped by requester"}
+                    </span>
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-amber-700 font-semibold">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    {request.mappingStatus === "mismatch" ? "Mismatch — Action Required" : "Awaiting Mapping"}
+                  </span>
+                )}
+              </DetailRow>
+            )}
           </div>
+          {needsMapping && request.mappingReason && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+              {request.mappingReason}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+          {needsMapping && (
+            <Button
+              size="sm"
+              className="bg-amber-600 hover:bg-amber-700 text-white"
+              onClick={() => setMapModalOpen(true)}
+              data-testid="button-details-map-sender"
+            >
+              <UserCheck className="w-4 h-4 mr-1.5" />
+              Map Sender & Release Payout
+            </Button>
+          )}
+          {canRemap && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setMapModalOpen(true)}
+              data-testid="button-details-change-sender"
+            >
+              <UserCheck className="w-4 h-4 mr-1.5" />
+              {request.mappedSenderSnapshot ? "Change Sender" : "Map Sender"}
+            </Button>
+          )}
           {awaiting && (
             <Button variant="outline" size="sm" onClick={() => onResendEmail(request)} data-testid="button-details-resend-email">
               <Mail className="w-4 h-4 mr-1.5" />
@@ -140,6 +198,12 @@ export function MoneyRequestDetailsDialog({
           )}
         </div>
       </DialogContent>
+      <MapSenderModal
+        request={request}
+        open={mapModalOpen}
+        onOpenChange={setMapModalOpen}
+        onMapped={() => onOpenChange(false)}
+      />
     </Dialog>
   );
 }

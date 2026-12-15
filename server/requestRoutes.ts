@@ -23,6 +23,8 @@ import {
   payAsSignedInUser,
   listAdminReceiveMoney,
   getAdminReceiveMoneyDetail,
+  getRequestMappingCandidates,
+  mapRequestToSender,
   createMoneyRequest,
   createPayinIntent,
   releasePayinIntent,
@@ -1211,6 +1213,102 @@ export function registerRequestMoneyRoutes(app: Express): void {
         return res.status(404).json({ error: { code: "NOT_FOUND", message: "Receive Money request not found." } });
       }
       res.json({ data: detail });
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
+
+  // ─── Payment-to-Sender Mapping & Saved Senders API (Scenarios 1–20) ──────
+
+  app.get("/api/senders", async (req, res) => {
+    try {
+      const userId = requireStrictAuth(req);
+      const list = await storage.listSavedSenders(userId);
+      res.json({
+        data: list.map((s) => ({
+          ...s,
+          createdAt: s.createdAt.toISOString(),
+        })),
+      });
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
+
+  app.post("/api/senders", async (req, res) => {
+    try {
+      const userId = requireStrictAuth(req);
+      const b = req.body ?? {};
+      const senderType: "individual" | "business" = b.senderType === "business" ? "business" : "individual";
+      if (senderType === "business" && !String(b.businessName ?? "").trim()) {
+        return res.status(400).json({ error: { code: "VALIDATION_ERROR", message: "Business name is required." } });
+      }
+      if (senderType === "individual" && (!String(b.firstName ?? "").trim() || !String(b.lastName ?? "").trim())) {
+        return res.status(400).json({ error: { code: "VALIDATION_ERROR", message: "First name and last name are required." } });
+      }
+      if (!String(b.email ?? "").trim()) {
+        return res.status(400).json({ error: { code: "VALIDATION_ERROR", message: "Email is required." } });
+      }
+      const created = await storage.createSavedSender({
+        id: randomUUID(),
+        ownerId: userId,
+        senderType,
+        firstName: String(b.firstName ?? "").trim(),
+        middleName: String(b.middleName ?? "").trim(),
+        lastName: String(b.lastName ?? "").trim(),
+        businessName: String(b.businessName ?? "").trim(),
+        email: String(b.email ?? "").trim().toLowerCase(),
+        countryCode: String(b.countryCode ?? "").trim(),
+        phone: String(b.phone ?? "").trim(),
+        dob: String(b.dob ?? "").trim(),
+        country: String(b.country ?? "United Kingdom").trim(),
+        currency: String(b.currency ?? "GBP").trim().toUpperCase(),
+        relationship: String(b.relationship ?? "Personal").trim(),
+        bankName: String(b.bankName ?? "").trim(),
+        accountNumber: String(b.accountNumber ?? "").trim(),
+        sortCode: String(b.sortCode ?? "").trim(),
+        iban: String(b.iban ?? "").trim(),
+        swift: String(b.swift ?? "").trim(),
+        narration: String(b.narration ?? "").trim(),
+        serviceType: String(b.serviceType ?? "Bank Deposit").trim(),
+        createdAt: new Date(),
+      });
+      res.status(201).json({ data: { ...created, createdAt: created.createdAt.toISOString() } });
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
+
+  app.delete("/api/senders/:id", async (req, res) => {
+    try {
+      const userId = requireStrictAuth(req);
+      const existing = await storage.getSavedSenderById(req.params.id);
+      if (!existing || existing.ownerId !== userId) {
+        return res.status(404).json({ error: { code: "NOT_FOUND", message: "Sender not found." } });
+      }
+      await storage.deleteSavedSender(existing.id);
+      res.json({ data: { deleted: true } });
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
+
+  app.get("/api/request-money/requests/:id/mapping-candidates", async (req, res) => {
+    try {
+      const userId = requireStrictAuth(req);
+      const data = await getRequestMappingCandidates(userId, req.params.id);
+      res.json({ data });
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
+
+  app.post("/api/request-money/requests/:id/map-sender", async (req, res) => {
+    try {
+      const userId = requireStrictAuth(req);
+      const { senderId, newSender } = req.body ?? {};
+      const data = await mapRequestToSender(userId, req.params.id, { senderId, newSender });
+      res.json({ data });
     } catch (err) {
       return handleError(res, err);
     }

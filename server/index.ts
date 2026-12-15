@@ -109,6 +109,7 @@ async function main() {
         snapshot.payoutAccounts as never[],
         snapshot.sequences,
         snapshot.sendMoneyTransactions as never[],
+        snapshot.savedSenders as never[],
       );
       log(
         `[devPersistence] restored ${snapshot.authUsers.length} user(s), ` +

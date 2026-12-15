@@ -34,6 +34,7 @@ export interface DevSnapshot {
   moneyRequests: Array<Record<string, unknown>>;
   payoutAccounts: Array<Record<string, unknown>>;
   sendMoneyTransactions: Array<Record<string, unknown>>;
+  savedSenders?: Array<Record<string, unknown>>;
   sequences: { invoice: number; moneyRequest: number; sendMoney: number };
 }
 
@@ -52,10 +53,11 @@ const DATE_FIELDS: Record<string, string[]> = {
   clientEmails: ["lastAttemptAt", "createdAt"],
   moneyRequests: [
     "expiresAt", "viewedAt", "sessionExpiresAt", "paymentInitiatedAt", "fundedAt",
-    "payoutSubmittedAt", "paidOutAt", "cancelledAt", "createdAt",
+    "payoutSubmittedAt", "paidOutAt", "cancelledAt", "mappedAt", "createdAt",
   ],
   payoutAccounts: ["createdAt", "verifiedAt"],
   sendMoneyTransactions: ["promoRedeemedAt", "createdAt", "paidAt", "cancelledAt"],
+  savedSenders: ["createdAt"],
 };
 
 function revive(collection: string, row: Record<string, unknown>): Record<string, unknown> {
@@ -87,6 +89,7 @@ export function loadSnapshot(): DevSnapshot | null {
       moneyRequests: (raw.moneyRequests ?? []).map((r) => revive("moneyRequests", r)),
       payoutAccounts: (raw.payoutAccounts ?? []).map((r) => revive("payoutAccounts", r)),
       sendMoneyTransactions: (raw.sendMoneyTransactions ?? []).map((r) => revive("sendMoneyTransactions", r)),
+      savedSenders: (raw.savedSenders ?? []).map((r) => revive("savedSenders", r)),
       sequences: {
         invoice: Number(raw.sequences?.invoice ?? 0) || 0,
         moneyRequest: Number(raw.sequences?.moneyRequest ?? 0) || 0,

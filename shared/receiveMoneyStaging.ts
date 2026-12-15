@@ -107,6 +107,29 @@ export interface RequestEarnQuote {
   schemeName?: string | null;
 }
 
+export type PayerMappingStatus =
+  | "auto_mapped"
+  | "mapped"
+  | "unmapped"
+  | "mismatch"
+  | "not_applicable";
+
+export interface MappedSenderSnapshot {
+  id: string;
+  senderType: "individual" | "business";
+  displayName: string;
+  firstName?: string;
+  middleName?: string;
+  lastName?: string;
+  businessName?: string;
+  email?: string;
+  country?: string;
+  currency?: string;
+  relationship?: string;
+  bankName?: string;
+  accountNumberMasked?: string;
+}
+
 export interface AdminReceiveMoneyListItem {
   id: string;
   referenceNumber: string;
@@ -122,6 +145,9 @@ export interface AdminReceiveMoneyListItem {
   amount: number;
   currency: string;
   description: string | null;
+  mappingStatus?: PayerMappingStatus | null;
+  mappedSenderName?: string | null;
+  mappingMatchScore?: number | null;
 }
 
 export interface AdminReceiveMoneyDetail extends AdminReceiveMoneyListItem {
@@ -142,6 +168,11 @@ export interface AdminReceiveMoneyDetail extends AdminReceiveMoneyListItem {
   payerProfile: PayerProfileSnapshot | null;
   invoice: ReceiveMoneyInvoiceSnapshot | null;
   localStatus: string;
+  mappedSenderId?: string | null;
+  mappedSenderSnapshot?: MappedSenderSnapshot | null;
+  mappedAt?: string | null;
+  mappingReason?: string | null;
+  mappingEscalated?: boolean;
 }
 
 /**
@@ -158,6 +189,8 @@ export function toStagingReceiveMoneyStatus(
   switch (localStatus) {
     case "paid_out":
       return { status: "PAID", statusLabel: STAGING_STATUS_LABELS.PAID };
+    case "awaiting_sender_mapping":
+      return { status: "PENDING_REVIEW", statusLabel: "Awaiting Sender Mapping" };
     case "funded":
     case "payout_pending":
       return { status: "PENDING_REVIEW", statusLabel: STAGING_STATUS_LABELS.PENDING_REVIEW };
