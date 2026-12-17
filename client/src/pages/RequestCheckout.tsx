@@ -76,15 +76,12 @@ import {
   devAuthorizeIntent,
   requestNewLink,
   payAsSignedIn,
-  getRequestEarnQuote,
   METHOD_LABELS,
   type PublicRequestView,
   type PayerSavedBankAccount,
   type Quote,
 } from "@/lib/requests";
-import { RequestEarnNotice } from "@/components/receive-money/RequestEarnNotice";
 import { StagingStatusBadge } from "@/components/receive-money/StagingStatusBadge";
-import type { RequestEarnQuote } from "@shared/receiveMoneyStaging";
 import { genderOptions } from "@/data/countries";
 import { useAuth } from "@/hooks/use-auth";
 import { useToast } from "@/hooks/use-toast";
@@ -164,7 +161,6 @@ export default function RequestCheckout() {
   const [pinCooldown, setPinCooldown] = useState(0);
   const [devPin, setDevPin] = useState("");
   const [showCodeBanner, setShowCodeBanner] = useState(true);
-  const [earnQuote, setEarnQuote] = useState<RequestEarnQuote | null>(null);
   const [signedInBusy, setSignedInBusy] = useState(false);
   // Tri-state for whether the typed email belongs to a known/existing user:
   // null = no valid email typed yet (hide "New to Mito?"),
@@ -237,36 +233,7 @@ export default function RequestCheckout() {
     retry: false,
   });
 
-  // Live Payer Discount quote from local PromoCode REQUEST_MONEY scheme (shared across ALL checkout steps)
-  const { data: senderQuote = null } = useQuery<RequestEarnQuote | null>({
-    queryKey: [
-      "request-earn-quote",
-      request?.requestNumber,
-      request?.payoutCurrency || request?.currency,
-      request?.payoutAmount,
-      request?.currency,
-      request?.amount,
-    ],
-    enabled: Boolean(request && (request.payoutCurrency || request.currency) && Number(request.payoutAmount ?? request.amount ?? 0) > 0),
-    staleTime: 0,
-    refetchOnWindowFocus: true,
-    queryFn: async () => {
-      if (!request) return null;
-      const payoutAmt = Number(request.payoutAmount ?? request.amount ?? 0);
-      const payAmt = Number(request.amount ?? 0);
-      const primaryCur = request.payoutCurrency || request.currency;
-      let q = await getRequestEarnQuote(primaryCur, payoutAmt);
-      if ((!q.eligible || q.senderReward <= 0) && request.currency && request.currency !== primaryCur && payAmt > 0) {
-        q = await getRequestEarnQuote(request.currency, payAmt);
-      }
-      return q.eligible && q.senderReward > 0 ? q : null;
-    },
-  });
-
-  const grossPayAmount = Number(request?.amount || 0);
-  const payerDiscountAmt = senderQuote?.senderReward ?? 0;
-  const netPayAmount = Math.max(0, Math.round((grossPayAmount - payerDiscountAmt) * 100) / 100);
-  const effectivePayAmount = payerDiscountAmt > 0 ? netPayAmount.toFixed(2) : (request?.amount ?? "0.00");
+  const effectivePayAmount = request?.amount ?? "0.00";
 
   // Only pre-fill email when the user arrived from the emailed link (/pay/e/:emailToken)
   // AND the request actually has the recipient's email. When the user pastes or clicks
@@ -388,7 +355,12 @@ export default function RequestCheckout() {
   // Status synchronization
   useEffect(() => {
     if (!request) return;
-    if (request.status === "funded" || request.status === "payout_pending" || request.status === "paid_out") {
+    if (
+      request.status === "funded" ||
+      request.status === "awaiting_sender_mapping" ||
+      request.status === "payout_pending" ||
+      request.status === "paid_out"
+    ) {
       setStep("status");
     }
   }, [request?.status]);
@@ -396,7 +368,7 @@ export default function RequestCheckout() {
   // Auto-redirect timer on success (winning payer only after submission; never while viewing bank transfer details)
   useEffect(() => {
     const shouldRedirect =
-      (request?.status === "paid_out" && Boolean(request?.isPaidByCurrentUser) && step === "status")
+      (["paid_out", "awaiting_sender_mapping"].includes(request?.status ?? "") && Boolean(request?.isPaidByCurrentUser) && step === "status")
       || (["authorisation_in_progress", "payment_processing", "payment_pending"].includes(request?.status ?? "") && !request?.isReservedByOther && step === "status")
       || step === "session_expired";
     if (!shouldRedirect) return;
@@ -439,7 +411,11 @@ export default function RequestCheckout() {
   }
 
   const symbol = CURRENCY_SYMBOLS[request.currency] ?? "";
-  const terminalPaid = request.status === "paid_out" || request.status === "funded" || request.status === "payout_pending";
+  const terminalPaid =
+    request.status === "paid_out" ||
+    request.status === "awaiting_sender_mapping" ||
+    request.status === "funded" ||
+    request.status === "payout_pending";
   const isPaidByCurrentUser = Boolean(request.isPaidByCurrentUser);
   const isReservedByOther = Boolean(request.isReservedByOther);
   const isExpired = request.status === "expired";
@@ -1085,7 +1061,8 @@ export default function RequestCheckout() {
       );
     }
 
-    if (request.status === "paid_out") {
+    if (request.status === "paid_out" || request.status === "awaiting_sender_mapping") {
+      const awaitingRecipientPayout = request.status === "awaiting_sender_mapping";
       return (
         <Shell>
           <StatusCard
@@ -1098,9 +1075,9 @@ export default function RequestCheckout() {
               <p className="text-3xl font-extrabold text-emerald-950 font-display">
                 {symbol}{effectivePayAmount} <span className="text-sm font-normal text-emerald-800">{request.currency}</span>
               </p>
-              {payerDiscountAmt > 0 && (
-                <p className="text-xs text-emerald-700 font-medium">
-                  Includes {symbol}{payerDiscountAmt.toFixed(2)} payer discount (was {symbol}{request.amount})
+              {awaitingRecipientPayout && (
+                <p className="text-xs text-emerald-800 font-medium pt-1">
+                  Your payment has been received. Your recipient&apos;s payout is being finalised.
                 </p>
               )}
             </div>
@@ -1997,7 +1974,7 @@ export default function RequestCheckout() {
     return (
       <Shell>
         <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="w-full max-w-xl">
-          <MitoSummaryCard request={request} senderQuote={senderQuote} busy={busy} onPay={handlePayNowClick} />
+          <MitoSummaryCard request={request} busy={busy} onPay={handlePayNowClick} />
         </motion.div>
       </Shell>
     );
@@ -2053,19 +2030,11 @@ export default function RequestCheckout() {
 
             <div>
               <p className="text-xs text-slate-500">
-                {payerDiscountAmt > 0 ? "You pay" : request.absorbFee === false ? "They receive" : "You pay"}
+                {request.absorbFee === false ? "They receive" : "You pay"}
               </p>
               <p className="text-5xl font-bold tracking-tight text-blue-600 mt-1" data-testid="checkout-amount">
                 {formatDisplayCurrencyAmount(request.currency, effectivePayAmount)}
               </p>
-              {payerDiscountAmt > 0 ? (
-                <p className="text-xs text-emerald-700 font-semibold mt-1">
-                  <span className="line-through text-slate-400 mr-1.5">
-                    {formatDisplayCurrencyAmount(request.currency, grossPayAmount)}
-                  </span>
-                  Save {formatDisplayCurrencyAmount(request.currency, payerDiscountAmt)}
-                </p>
-              ) : null}
             </div>
           </div>
 
@@ -2569,7 +2538,7 @@ function formatDisplayCurrencyAmount(currency: string, amount: string | number |
   return `${currency} ${formatted}`;
 }
 
-function PaymentBreakdown({ request, payerDiscount = 0 }: { request: PublicRequestView; payerDiscount?: number }) {
+function PaymentBreakdown({ request }: { request: PublicRequestView }) {
   const total = parseFloat(request.amount);
   const fee = parseFloat(request.feeAmount ?? "0") || 0;
   const actualSent = total - fee;
@@ -2603,7 +2572,7 @@ function PaymentBreakdown({ request, payerDiscount = 0 }: { request: PublicReque
         <div className={line}>
           <div>
             <p className={`font-semibold ${isGbp ? "text-slate-900" : "text-blue-600"}`}>
-              {payerDiscount > 0 ? "Request total" : "You pay"}
+              You pay
             </p>
             <p className="text-xs text-slate-500">{isGbp && request.absorbFee === false ? "Indicative" : "Locked"}</p>
           </div>
@@ -2611,23 +2580,6 @@ function PaymentBreakdown({ request, payerDiscount = 0 }: { request: PublicReque
             {formatDisplayCurrencyAmount(request.currency, total)}
           </span>
         </div>
-
-        {payerDiscount > 0 && (
-          <>
-            <div className={line} data-testid="breakdown-payer-discount">
-              <span className="text-emerald-700 font-medium">Payer discount</span>
-              <span className="font-semibold tabular-nums text-emerald-700">
-                -{formatDisplayCurrencyAmount(request.currency, payerDiscount)}
-              </span>
-            </div>
-            <div className={line} data-testid="breakdown-net-pay">
-              <span className="font-semibold text-blue-600">Net you pay</span>
-              <span className="font-bold tabular-nums text-blue-600">
-                {formatDisplayCurrencyAmount(request.currency, Math.max(0, total - payerDiscount))}
-              </span>
-            </div>
-          </>
-        )}
 
         <div className={line}>
           <span className="text-slate-700">Transaction fee ({request.currency})</span>
@@ -2676,19 +2628,13 @@ function PaymentBreakdown({ request, payerDiscount = 0 }: { request: PublicReque
 
 function MitoSummaryCard({
   request,
-  senderQuote,
   busy,
   onPay,
 }: {
   request: PublicRequestView;
-  senderQuote: RequestEarnQuote | null;
   busy?: boolean;
   onPay: () => void;
 }) {
-  const grossPay = Number(request.amount || 0);
-  const discountAmt = senderQuote?.senderReward ?? 0;
-  const netPay = Math.max(0, grossPay - discountAmt);
-
   return (
     <Card className="shadow-xl overflow-hidden border-2 border-blue-600 bg-white" data-testid="mito-summary-card">
       <div className="px-6 pt-6 pb-2 space-y-4 text-center" data-testid="checkout-summary">
@@ -2710,35 +2656,15 @@ function MitoSummaryCard({
         </div>
         <div>
           <p className="text-xs text-slate-500">
-            {discountAmt > 0 ? "You pay" : request.absorbFee === false ? "They receive" : "You pay"}
+            {request.absorbFee === false ? "They receive" : "You pay"}
           </p>
           <p className="text-5xl font-bold tracking-tight text-blue-600 mt-1" data-testid="checkout-amount">
-            {formatDisplayCurrencyAmount(request.currency, discountAmt > 0 ? netPay : request.amount)}
+            {formatDisplayCurrencyAmount(request.currency, request.amount)}
           </p>
-          {discountAmt > 0 ? (
-            <p className="text-xs text-emerald-700 font-semibold mt-1">
-              <span className="line-through text-slate-400 mr-1.5">
-                {formatDisplayCurrencyAmount(request.currency, grossPay)}
-              </span>
-              Save {formatDisplayCurrencyAmount(request.currency, discountAmt)}
-            </p>
-          ) : null}
         </div>
       </div>
       <CardContent className="p-6 pt-3 space-y-4">
-        {senderQuote ? (
-          <div className="space-y-2" data-testid="payer-discount-summary">
-            <RequestEarnNotice text={senderQuote.senderText} />
-            <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-medium text-emerald-900">
-              <span>Payment discount applied</span>
-              <span>
-                -{formatDisplayCurrencyAmount(request.currency, discountAmt)} · Net to pay:{" "}
-                <strong>{formatDisplayCurrencyAmount(request.currency, netPay)}</strong>
-              </span>
-            </div>
-          </div>
-        ) : null}
-        <PaymentBreakdown request={request} payerDiscount={discountAmt} />
+        <PaymentBreakdown request={request} />
         <RequesterProvidedAccountNotice request={request} />
         <Button
           variant="outline"

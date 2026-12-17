@@ -196,6 +196,32 @@ export function balanceFor(wallet: Wallet | undefined, currency: string): Wallet
   );
 }
 
+/** Live available Receive Money bonus balance for a currency (from earned REQUEST_MONEY wallet credits). */
+export function receiveMoneyWalletBalanceFor(wallet: Wallet | undefined, currency: string): number {
+  if (!wallet) return 0;
+  const c = currency.toUpperCase();
+  const fromUnused = (wallet.unused ?? [])
+    .filter(
+      (item) =>
+        (item.currency || "").toUpperCase() === c &&
+        String(item.credit_source_detail || "").toUpperCase() === "REQUEST_MONEY" &&
+        (item.status === "UNUSED" || item.status === "PARTLY_USED") &&
+        Number(item.remaining || 0) > 0,
+    )
+    .reduce((sum, item) => sum + Number(item.remaining || 0), 0);
+  if (fromUnused > 0) return Math.round(fromUnused * 100) / 100;
+  const earned = (wallet.history ?? [])
+    .filter(
+      (h) =>
+        (h.currency || "").toUpperCase() === c &&
+        String(h.credit_source_detail || "").toUpperCase() === "REQUEST_MONEY" &&
+        h.type === "EARNED",
+    )
+    .reduce((sum, h) => sum + Number(h.amount || 0), 0);
+  const availableCap = balanceFor(wallet, c).available;
+  return Math.round(Math.min(earned, availableCap) * 100) / 100;
+}
+
 /** Progress segments filled (of 3) and tone for a referral's journey bar. */
 export function referralStage(status: MyReferral["status"]): { filled: number; tone: "teal" | "primary" | "muted" } {
   switch (status) {
