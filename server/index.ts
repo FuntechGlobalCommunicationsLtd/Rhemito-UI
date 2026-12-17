@@ -73,7 +73,12 @@ async function main() {
   // Session middleware — uses Postgres (`connect-pg-simple`) whenever DATABASE_URL is
   // configured so sessions survive Render deploys/restarts; otherwise uses the dev
   // file-backed store locally and MemoryStore as last-resort fallback.
-  const { isPostgresConfigured, createPgSessionStore, loadPgSnapshot } = await import("./pgPersistence");
+  const { isPostgresConfigured, ensurePgTables, createPgSessionStore, loadPgSnapshot } = await import("./pgPersistence");
+  if (isPostgresConfigured()) {
+    await ensurePgTables().catch((err) =>
+      console.warn("[pgPersistence] table setup warning:", err instanceof Error ? err.message : err),
+    );
+  }
   const SessionStore = isPostgresConfigured()
     ? createPgSessionStore(session)
     : process.env.NODE_ENV === "production"
