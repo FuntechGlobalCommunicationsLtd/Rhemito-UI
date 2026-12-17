@@ -54,23 +54,33 @@ export function getPgPool(): Pool | null {
   return pool;
 }
 
-async function ensureStateTable(): Promise<boolean> {
+export async function ensurePgTables(): Promise<boolean> {
   const p = getPgPool();
   if (!p) return false;
   if (!tableReady) {
-    tableReady = p
-      .query(
+    tableReady = (async () => {
+      await p.query(
         `CREATE TABLE IF NOT EXISTS rhemito_app_state (
           key TEXT PRIMARY KEY,
           payload JSONB NOT NULL,
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )`,
-      )
-      .then(() => undefined)
-      .catch((err) => {
-        tableReady = null;
-        throw err;
-      });
+      );
+      await p.query(
+        `CREATE TABLE IF NOT EXISTS "user_sessions" (
+          "sid" varchar NOT NULL COLLATE "default",
+          "sess" json NOT NULL,
+          "expire" timestamp(6) NOT NULL,
+          CONSTRAINT "user_sessions_pkey" PRIMARY KEY ("sid")
+        )`,
+      );
+      await p.query(
+        `CREATE INDEX IF NOT EXISTS "IDX_user_sessions_expire" ON "user_sessions" ("expire")`,
+      );
+    })().catch((err) => {
+      tableReady = null;
+      throw err;
+    });
   }
   await tableReady;
   return true;
@@ -79,7 +89,7 @@ async function ensureStateTable(): Promise<boolean> {
 export async function loadPgSnapshot(): Promise<DevSnapshot | null> {
   if (!isPostgresConfigured()) return null;
   try {
-    await ensureStateTable();
+    await ensurePgTables();
     const p = getPgPool();
     if (!p) return null;
     const res = await p.query<{ payload: Partial<DevSnapshot> }>(
@@ -97,7 +107,7 @@ export async function loadPgSnapshot(): Promise<DevSnapshot | null> {
 async function persistNow(snapshot: DevSnapshot): Promise<void> {
   if (!isPostgresConfigured()) return;
   try {
-    await ensureStateTable();
+    await ensurePgTables();
     const p = getPgPool();
     if (!p) return;
     await p.query(
@@ -152,7 +162,9 @@ export function createPgSessionStore(sessionModule: typeof session): session.Sto
   return new PgStore({
     pool: p,
     tableName: "user_sessions",
-    createTableIfMissing: true,
+    // Table & index are created in SQL via ensurePgTables() so bundled dist/index.cjs
+    // never tries to read connect-pg-simple's table.sql from __dirname.
+    createTableIfMissing: false,
     errorLog: (err: unknown) => {
       console.warn("[pgPersistence] session store warning:", err instanceof Error ? err.message : String(err));
     },
