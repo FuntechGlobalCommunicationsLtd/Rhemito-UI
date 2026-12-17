@@ -16,9 +16,43 @@ import path from "path";
 import type { Request } from "express";
 import {
   getMitoRetailToken,
+  isFurpReadOnly,
   isMitoRetailConfigured,
   loadMitoRetailCredentials,
 } from "./mitoRetail";
+
+export { isFurpReadOnly };
+
+/**
+ * Staging FURP is read-only by default: only GET/HEAD/OPTIONS (excluding known mutating GETs)
+ * and explicitly allowlisted read/auth/quote POST endpoints may contact Staging FURP.
+ */
+const FURP_READ_ONLY_POST_ALLOWLIST = [
+  /^\/api\/v1\/auth\/check-email(?:\?|$)/i,
+  /^\/api\/v1\/auth\/login(?:\?|$)/i,
+  /^\/api\/v1\/mito\/auth\/login(?:\?|$)/i,
+  /^\/api\/v1\/bank\/getbankingdetails(?:\?|$)/i,
+  /^\/api\/v1\/rate\/validaterate(?:\?|$)/i,
+  /^\/api\/v1\/mito\/exchange\/rates(?:\?|$)/i,
+];
+
+const FURP_MUTATING_GET_DENYLIST = [
+  /^\/api\/v1\/mito\/beneficiaries\/deletebeneficiary(?:\?|$)/i,
+  /^\/api\/v1\/mito\/transactions\/paymentconfirmation(?:\?|$)/i,
+];
+
+export function isFurpReadOnlyAllowedRequest(method: string, pathWithQuery: string): boolean {
+  if (!isFurpReadOnly()) return true;
+  const upper = String(method || "GET").toUpperCase();
+  const normalizedPath = pathWithQuery.startsWith("/") ? pathWithQuery : `/${pathWithQuery}`;
+  if (upper === "GET" || upper === "HEAD" || upper === "OPTIONS") {
+    return !FURP_MUTATING_GET_DENYLIST.some((rx) => rx.test(normalizedPath));
+  }
+  if (upper === "POST") {
+    return FURP_READ_ONLY_POST_ALLOWLIST.some((rx) => rx.test(normalizedPath));
+  }
+  return false;
+}
 
 declare module "express-session" {
   interface SessionData {
@@ -177,9 +211,18 @@ export async function furpLoginCustomer(email: string, password: string): Promis
       body: JSON.stringify({ email, password, rememberMe: false }),
       signal: AbortSignal.timeout(6000),
     });
-    const body = (await res.json().catch(() => ({}))) as { data?: Record<string, any> };
+    const body = (await res.json().catch(() => ({}))) as {
+      data?: Record<string, any>;
+      message?: string;
+      error?: string;
+      errors?: unknown;
+    };
     const data = body?.data;
-    if (!res.ok || !data?.token) return null;
+    if (!res.ok || !data?.token) {
+      const reason = body?.message || body?.error || (res.ok ? "missing token in response" : res.statusText || "unauthorized");
+      console.warn(`[furp] Staging FURP login rejected for ${email}: HTTP ${res.status} (${reason})`);
+      return null;
+    }
 
     let profile: Record<string, any> | null = null;
     try {
@@ -227,6 +270,18 @@ export async function furpFetchJson<T = any>(
     timeoutMs?: number;
   },
 ): Promise<FurpJsonResult<T>> {
+  const method = (opts.method ?? "GET").toUpperCase();
+  if (!isFurpReadOnlyAllowedRequest(method, pathWithQuery)) {
+    console.warn(`[furp] read-only guard blocked outbound write: ${method} ${pathWithQuery}`);
+    return {
+      ok: false,
+      status: 403,
+      body: {
+        message: "Staging FURP is configured read-only; outbound writes are disabled.",
+        code: "FURP_READ_ONLY",
+      } as T,
+    };
+  }
   const { baseUrl, apiKey } = baseUrlAndKey();
   const url = `${baseUrl}${pathWithQuery.startsWith("/") ? "" : "/"}${pathWithQuery}`;
 
@@ -267,6 +322,17 @@ export async function furpPostMultipart<T = any>(
   fields: Record<string, string>,
   attachment?: { buffer: Buffer; filename: string; contentType: string },
 ): Promise<FurpJsonResult<T>> {
+  if (!isFurpReadOnlyAllowedRequest("POST", pathWithQuery)) {
+    console.warn(`[furp] read-only guard blocked outbound multipart write: POST ${pathWithQuery}`);
+    return {
+      ok: false,
+      status: 403,
+      body: {
+        message: "Staging FURP is configured read-only; outbound writes are disabled.",
+        code: "FURP_READ_ONLY",
+      } as T,
+    };
+  }
   const { baseUrl, apiKey } = baseUrlAndKey();
   const form = new FormData();
   for (const [k, v] of Object.entries(fields)) form.append(k, v);

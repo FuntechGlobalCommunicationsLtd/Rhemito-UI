@@ -539,8 +539,21 @@ export interface MitoRetailUpdateUserPayload {
   birthCountryIso3: string;
 }
 
+export function isFurpReadOnly(): boolean {
+  if (process.env.FURP_READ_ONLY === "1") return true;
+  if (process.env.FURP_READ_ONLY === "0" || process.env.FURP_ALLOW_WRITES === "1") return false;
+  // Allow in-process Vitest stub contract tests (MITO_RETAIL_ALLOW_IN_VITEST=1)
+  // while keeping all real runtimes strictly read-only against Staging FURP.
+  if (process.env.VITEST && process.env.MITO_RETAIL_ALLOW_IN_VITEST === "1") return false;
+  return true;
+}
+
 export async function updateMitoRetailUser(payload: MitoRetailUpdateUserPayload): Promise<boolean> {
   if (!isMitoRetailConfigured()) return false;
+  if (isFurpReadOnly()) {
+    log(`🔒 FURP read-only mode: skipped POST /api/v1/mito/Users/UpdateUser (userId=${payload.userId})`, "mito-retail");
+    return false;
+  }
   try {
     const creds = loadMitoRetailCredentials()!;
     const { token } = await getMitoRetailToken();
@@ -585,7 +598,7 @@ export async function registerOrSyncMitoRetailUser(user: AuthUser): Promise<stri
     mitoUserIdByRhemitoId.set(user.id, preExisting.userId);
     mitoUserIdByEmail.set(cleanEmail, preExisting.userId);
     saveUserMappingsToDisk();
-    if (payload.street && payload.addressCity && payload.addressPostcode && payload.dateOfBirth) {
+    if (!isFurpReadOnly() && payload.street && payload.addressCity && payload.addressPostcode && payload.dateOfBirth) {
       await updateMitoRetailUser({
         userId: preExisting.userId,
         phoneNumber: payload.phoneNumber,
@@ -606,6 +619,11 @@ export async function registerOrSyncMitoRetailUser(user: AuthUser): Promise<stri
     }
     log(`ℹ️ Linked existing Mito Sandbox user ${cleanEmail} (mitoUserId=${preExisting.userId})`, "mito-retail");
     return preExisting.userId;
+  }
+
+  if (isFurpReadOnly()) {
+    log(`🔒 FURP read-only mode: skipped POST /api/v1/mito/Users for ${cleanEmail} (local-only user)`, "mito-retail");
+    return null;
   }
 
     const res = await fetch(`${creds.baseUrl}/api/v1/mito/Users`, {
@@ -2122,7 +2140,10 @@ function createLocalMitoBeneficiary(input: CreateMitoBeneficiaryInput): CreateMi
 export async function createMitoBeneficiary(
   input: CreateMitoBeneficiaryInput,
 ): Promise<CreateMitoBeneficiaryResult | null> {
-  if (!isMitoRetailConfigured() || String(input.providerId || "").startsWith(FALLBACK_PROVIDER_ID_PREFIX)) {
+  if (!isMitoRetailConfigured() || isFurpReadOnly() || String(input.providerId || "").startsWith(FALLBACK_PROVIDER_ID_PREFIX)) {
+    if (isFurpReadOnly()) {
+      log(`🔒 FURP read-only mode: storing beneficiary locally without POST /api/v1/mito/Beneficiaries`, "mito-retail");
+    }
     return createLocalMitoBeneficiary(input);
   }
   try {
@@ -2351,7 +2372,12 @@ loadUpdatedBeneficiariesFromDisk();
   saveDeletedBeneficiariesToDisk();
   if (isLocalMitoBeneficiaryId(cleanId)) removeLocalMitoBeneficiary(cleanId);
 
-  if (!isMitoRetailConfigured() || !cleanId || cleanId === "LOCAL" || isLocalMitoBeneficiaryId(cleanId)) return true;
+  if (!isMitoRetailConfigured() || isFurpReadOnly() || !cleanId || cleanId === "LOCAL" || isLocalMitoBeneficiaryId(cleanId)) {
+    if (isFurpReadOnly() && cleanId && cleanId !== "LOCAL") {
+      log(`🔒 FURP read-only mode: deleted beneficiary locally only (beneficiaryId=${cleanId})`, "mito-retail");
+    }
+    return true;
+  }
   try {
     const creds = loadMitoRetailCredentials()!;
     const { token } = await getMitoRetailToken();
@@ -2493,7 +2519,7 @@ export async function updateMitoBeneficiary(params: {
     acctNumber: cleanAcct,
   });
 
-  if (isMitoRetailConfigured() && cleanId && cleanId !== "LOCAL" && !isLocalMitoBeneficiaryId(cleanId)) {
+  if (isMitoRetailConfigured() && !isFurpReadOnly() && cleanId && cleanId !== "LOCAL" && !isLocalMitoBeneficiaryId(cleanId)) {
     try {
       const creds = loadMitoRetailCredentials()!;
       const { token } = await getMitoRetailToken();
@@ -2905,6 +2931,10 @@ export async function sendMitoTransaction(input: {
   message?: string;
 } | null> {
   if (!isMitoRetailConfigured()) return null;
+  if (isFurpReadOnly()) {
+    log(`🔒 FURP read-only mode: skipped POST /api/v1/Transaction/SendMoney`, "mito-retail");
+    return null;
+  }
   const creds = loadMitoRetailCredentials()!;
   const { token } = await getMitoRetailToken();
 
@@ -3157,6 +3187,10 @@ export async function initiateMitoHostedTransaction(input: {
   message?: string;
 } | null> {
   if (!isMitoRetailConfigured()) return null;
+  if (isFurpReadOnly()) {
+    log(`🔒 FURP read-only mode: skipped POST /api/v1/mito/Transactions/InitiateHostedTransaction`, "mito-retail");
+    return null;
+  }
   const creds = loadMitoRetailCredentials()!;
   const { token } = await getMitoRetailToken();
 
@@ -3296,6 +3330,10 @@ export async function createMitoKycJourney(input: {
   journeyType?: number;
 }): Promise<MitoKycJourneyResult | null> {
   if (!isMitoRetailConfigured()) return null;
+  if (isFurpReadOnly()) {
+    log(`🔒 FURP read-only mode: skipped POST /api/v1/mito/Journey (compliance)`, "mito-retail");
+    return null;
+  }
   const creds = loadMitoRetailCredentials()!;
   const { token } = await getMitoRetailToken();
   const effectiveUserId = (input.userId || DEFAULT_MITO_SENDER_USER_ID).trim();
@@ -3543,6 +3581,10 @@ export async function initiateMitoPlaidRetailCollection(input: {
   message?: string;
 } | null> {
   if (!isMitoRetailConfigured()) return null;
+  if (isFurpReadOnly()) {
+    log(`🔒 FURP read-only mode: skipped Plaid Retail journey write on Staging FURP`, "mito-retail");
+    return null;
+  }
   const creds = loadMitoRetailCredentials()!;
   const { token } = await getMitoRetailToken();
   const effectiveUserId = (input.userId || DEFAULT_MITO_SENDER_USER_ID).trim();
@@ -3814,7 +3856,7 @@ export async function syncMitoPlaidRetailPaymentStatus(input: {
     let stUpper = String(state?.status || "").trim().toUpperCase();
     const effectiveRetailRef = state?.reference || retailRef;
 
-    if (stUpper === "AWAITINGAFFILIATEUPDATE" && effectiveRetailRef) {
+    if (!isFurpReadOnly() && stUpper === "AWAITINGAFFILIATEUPDATE" && effectiveRetailRef) {
       const confirmRes = await fetch(
         `${creds.baseUrl}/api/v1/mito/Transactions/PaymentConfirmation?referenceNo=${encodeURIComponent(effectiveRetailRef)}&approvalStatus=Approve`,
         {
@@ -3835,8 +3877,9 @@ export async function syncMitoPlaidRetailPaymentStatus(input: {
 
     const psAfterConfirm = String(state?.paymentStatus || "").trim().toUpperCase();
     if (
-      stUpper === "READYTOPROCESS" ||
-      (psAfterConfirm === "PAID" && stUpper !== "INPROGRESS" && stUpper !== "PROCESSED")
+      !isFurpReadOnly() &&
+      (stUpper === "READYTOPROCESS" ||
+        (psAfterConfirm === "PAID" && stUpper !== "INPROGRESS" && stUpper !== "PROCESSED"))
     ) {
       const moveRes = await fetch(`${creds.baseUrl}/api/v1/HangFire/MoveRetailToTransaction`, {
         method: "POST",
