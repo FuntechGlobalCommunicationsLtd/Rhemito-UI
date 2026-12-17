@@ -70,10 +70,15 @@ async function main() {
   // are marked Secure only when the actual connection is HTTPS.
   app.set("trust proxy", 1);
 
-  // Session middleware — development swaps in a file-backed store so logins
-  // survive dev-server restarts; production must use a shared store (Postgres).
-  const SessionStore =
-    process.env.NODE_ENV === "production" ? undefined : new (await import("./fileSessionStore")).FileSessionStore();
+  // Session middleware — uses Postgres (`connect-pg-simple`) whenever DATABASE_URL is
+  // configured so sessions survive Render deploys/restarts; otherwise uses the dev
+  // file-backed store locally and MemoryStore as last-resort fallback.
+  const { isPostgresConfigured, createPgSessionStore, loadPgSnapshot } = await import("./pgPersistence");
+  const SessionStore = isPostgresConfigured()
+    ? createPgSessionStore(session)
+    : process.env.NODE_ENV === "production"
+      ? undefined
+      : new (await import("./fileSessionStore")).FileSessionStore();
 
   app.use(
     session({
@@ -92,9 +97,12 @@ async function main() {
 
   // Restore persisted users, invoices, money requests, and transactions on boot
   // so created records survive restarts (skipped only in automated tests).
+  // Prefers PostgreSQL when DATABASE_URL is set, falling back to the local snapshot file.
   if (process.env.NODE_ENV !== "test" && !process.env.VITEST) {
+    const pgSnapshot = isPostgresConfigured() ? await loadPgSnapshot() : null;
     const { loadSnapshot } = await import("./devPersistence");
-    const snapshot = loadSnapshot();
+    const snapshot = pgSnapshot ?? loadSnapshot();
+    const source = pgSnapshot ? "pgPersistence" : "devPersistence";
     if (snapshot) {
       storage.hydrateForDev(
         snapshot.authUsers as never[],
@@ -112,10 +120,12 @@ async function main() {
         snapshot.savedSenders as never[],
       );
       log(
-        `[devPersistence] restored ${snapshot.authUsers.length} user(s), ` +
+        `[${source}] restored ${snapshot.authUsers.length} user(s), ` +
         `${snapshot.groupPayCampaigns.length} campaign(s), ${snapshot.invoices.length} invoice(s), ` +
         `${snapshot.moneyRequests.length} money request(s)`,
       );
+    } else if (isPostgresConfigured()) {
+      log("[pgPersistence] connected to PostgreSQL (starting with empty state)");
     }
   }
 

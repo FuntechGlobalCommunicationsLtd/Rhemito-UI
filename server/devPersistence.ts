@@ -72,30 +72,34 @@ function revive(collection: string, row: Record<string, unknown>): Record<string
   return out;
 }
 
+export function reviveSnapshot(raw: Partial<DevSnapshot>): DevSnapshot {
+  return {
+    authUsers: (raw.authUsers ?? []).map((r) => revive("authUsers", r)),
+    otpCodes: (raw.otpCodes ?? []).map((r) => revive("otpCodes", r)),
+    groupPayCampaigns: (raw.groupPayCampaigns ?? []).map((r) => revive("groupPayCampaigns", r)),
+    groupPayContributions: (raw.groupPayContributions ?? []).map((r) => revive("groupPayContributions", r)),
+    sessions: raw.sessions ?? {},
+    invoices: (raw.invoices ?? []).map((r) => revive("invoices", r)),
+    invoiceDocuments: (raw.invoiceDocuments ?? []).map((r) => revive("invoiceDocuments", r)),
+    invoiceEvents: (raw.invoiceEvents ?? []).map((r) => revive("invoiceEvents", r)),
+    clientEmails: (raw.clientEmails ?? []).map((r) => revive("clientEmails", r)),
+    moneyRequests: (raw.moneyRequests ?? []).map((r) => revive("moneyRequests", r)),
+    payoutAccounts: (raw.payoutAccounts ?? []).map((r) => revive("payoutAccounts", r)),
+    sendMoneyTransactions: (raw.sendMoneyTransactions ?? []).map((r) => revive("sendMoneyTransactions", r)),
+    savedSenders: (raw.savedSenders ?? []).map((r) => revive("savedSenders", r)),
+    sequences: {
+      invoice: Number(raw.sequences?.invoice ?? 0) || 0,
+      moneyRequest: Number(raw.sequences?.moneyRequest ?? 0) || 0,
+      sendMoney: Number(raw.sequences?.sendMoney ?? 0) || 0,
+    },
+  };
+}
+
 export function loadSnapshot(): DevSnapshot | null {
   try {
     if (!fs.existsSync(SNAPSHOT_FILE)) return null;
     const raw = JSON.parse(fs.readFileSync(SNAPSHOT_FILE, "utf-8")) as Partial<DevSnapshot>;
-    return {
-      authUsers: (raw.authUsers ?? []).map((r) => revive("authUsers", r)),
-      otpCodes: (raw.otpCodes ?? []).map((r) => revive("otpCodes", r)),
-      groupPayCampaigns: (raw.groupPayCampaigns ?? []).map((r) => revive("groupPayCampaigns", r)),
-      groupPayContributions: (raw.groupPayContributions ?? []).map((r) => revive("groupPayContributions", r)),
-      sessions: raw.sessions ?? {},
-      invoices: (raw.invoices ?? []).map((r) => revive("invoices", r)),
-      invoiceDocuments: (raw.invoiceDocuments ?? []).map((r) => revive("invoiceDocuments", r)),
-      invoiceEvents: (raw.invoiceEvents ?? []).map((r) => revive("invoiceEvents", r)),
-      clientEmails: (raw.clientEmails ?? []).map((r) => revive("clientEmails", r)),
-      moneyRequests: (raw.moneyRequests ?? []).map((r) => revive("moneyRequests", r)),
-      payoutAccounts: (raw.payoutAccounts ?? []).map((r) => revive("payoutAccounts", r)),
-      sendMoneyTransactions: (raw.sendMoneyTransactions ?? []).map((r) => revive("sendMoneyTransactions", r)),
-      savedSenders: (raw.savedSenders ?? []).map((r) => revive("savedSenders", r)),
-      sequences: {
-        invoice: Number(raw.sequences?.invoice ?? 0) || 0,
-        moneyRequest: Number(raw.sequences?.moneyRequest ?? 0) || 0,
-        sendMoney: Number(raw.sequences?.sendMoney ?? 0) || 0,
-      },
-    };
+    return reviveSnapshot(raw);
   } catch (err) {
     console.warn("[devPersistence] snapshot load failed (starting fresh):", err instanceof Error ? err.message : err);
     return null;
@@ -108,6 +112,14 @@ let latestSnapshot: DevSnapshot | null = null;
 export function queuePersist(build: () => DevSnapshot, emitter?: EventEmitter): void {
   if (process.env.NODE_ENV === "test" || process.env.VITEST) return;
   latestSnapshot = build();
+  if (process.env.DATABASE_URL && process.env.DATABASE_URL.trim().length > 0) {
+    const snap = latestSnapshot;
+    import("./pgPersistence")
+      .then(({ queuePgPersist }) => queuePgPersist(snap))
+      .catch(() => {
+        /* pg persistence optional */
+      });
+  }
   if (writeTimer) return; // debounced write-through
   writeTimer = setTimeout(() => {
     writeTimer = null;
