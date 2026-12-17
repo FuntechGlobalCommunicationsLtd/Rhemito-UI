@@ -424,9 +424,9 @@ export async function onMoneyRequestPaid(
   requesterId: string,
   request: { requestNumber: string; amount: number | string; currency: string },
 ): Promise<void> {
-  try {
+  const sendEvent = async () => {
     await syncCustomer(requesterId);
-    const res = await mito("/api/bonus/events", {
+    return mito("/api/bonus/events", {
       method: "POST",
       body: {
         type: "MONEY_REQUEST_PAID",
@@ -436,11 +436,22 @@ export async function onMoneyRequestPaid(
         currency: request.currency,
       },
     });
+  };
+  try {
+    let res: Json;
+    try {
+      res = await sendEvent();
+    } catch (firstErr) {
+      const retryable = firstErr instanceof RewardsError ? firstErr.status >= 500 : true;
+      if (!retryable || process.env.VITEST) throw firstErr;
+      await new Promise((r) => setTimeout(r, 2000));
+      res = await sendEvent();
+    }
     for (const award of (res.awards as Json[]) ?? []) {
       if (award.status !== "AWARDED" || bonusFeedOn()) continue;
       await notify(requesterId, "reward_earned", {
         amount: fmtMoney(award.amount, award.currency),
-        message: `Bonus earned: ${award.scheme_name}.`,
+        message: `Bonus credited to your Receive Money wallet: ${award.scheme_name}.`,
         expires: ukDate(`${award.expires_at}T12:00:00Z`),
       });
     }

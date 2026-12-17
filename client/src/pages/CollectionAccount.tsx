@@ -4,7 +4,9 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Copy } from "lucide-react";
 import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { useAuth } from "@/hooks/use-auth";
+import { useRewards } from "@/hooks/use-rewards";
 import { useToast } from "@/hooks/use-toast";
+import { receiveMoneyWalletBalanceFor } from "@/lib/rewards";
 import { welcomeName } from "@/lib/userDisplay";
 import { getSendMoneyTransactions } from "@/lib/sendMoney";
 import { cn } from "@/lib/utils";
@@ -34,6 +36,7 @@ export default function CollectionAccount() {
     useState<WalletCurrencyAccount["code"]>("GBP");
 
   const isDemoUser = !isAuthLoading && (!user || user.id === "user_123");
+  const rewards = useRewards();
 
   const sendMoneyQuery = useQuery({
     queryKey: ["/api/send-money/transactions", user?.id ?? "demo"],
@@ -87,14 +90,14 @@ export default function CollectionAccount() {
           0
         );
         map[acct.code] = {
-          balanceText: "0.00",
+          balanceText: formatAccountAmount(receiveMoneyWalletBalanceFor(rewards.data?.wallet, acct.code)),
           amountSentText: formatAccountAmount(sumSent),
           txCount: matching.length,
         };
       }
     }
     return map;
-  }, [isDemoUser, sendMoneyQuery.data]);
+  }, [isDemoUser, sendMoneyQuery.data, rewards.data?.wallet]);
 
   const activeWalletStats = walletStatsByCurrency[selectedWallet.code];
 

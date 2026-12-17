@@ -1984,16 +1984,10 @@ export async function fetchRequestEarnQuote(
       requesterReward = Math.max(0, Number(active.credit_amount || 0));
     }
 
-    // Combined maximum bonus cap (Requester + Payer treated as ONE request) in Amount or %, % <= 100, and never > request amount
+    // Maximum requester bonus cap in Amount or %, % <= 100, and never > request amount
     const rules = active.eligibility_rules || {};
     const maxType = String(active.max_bonus_type || rules.maxBonusType || "AMOUNT").toUpperCase();
     const maxVal = Math.max(0, Number(active.max_bonus_value ?? rules.maxBonusValue ?? active.max_award ?? active.max_reward ?? 0));
-
-    const senderType = String(active.sender_reward_type || rules.senderRewardType || "FIXED").toUpperCase();
-    let senderReward =
-      senderType === "PERCENTAGE" || senderType === "PERCENT"
-        ? (value * Math.min(100, Math.max(0, Number(active.sender_reward_percentage ?? rules.senderRewardPercentage ?? 0)))) / 100
-        : Math.max(0, Number(active.sender_reward || 0));
 
     const configuredCap =
       maxVal > 0
@@ -2001,32 +1995,16 @@ export async function fetchRequestEarnQuote(
           ? (value * Math.min(100, maxVal)) / 100
           : maxVal
         : value;
-    const combinedCap = Math.min(value, configuredCap);
+    const bonusCap = Math.min(value, configuredCap);
 
-    const combinedRaw = requesterReward + senderReward;
-    if (combinedRaw > combinedCap && combinedRaw > 0) {
-      const ratio = combinedCap / combinedRaw;
-      requesterReward = Math.floor(requesterReward * ratio * 100) / 100;
-      senderReward = Math.min(
-        Math.floor(senderReward * ratio * 100) / 100,
-        Math.max(0, Math.round((combinedCap - requesterReward) * 100) / 100),
-      );
-    } else {
-      requesterReward = Math.round(requesterReward * 100) / 100;
-      senderReward = Math.round(senderReward * 100) / 100;
-    }
+    requesterReward = Math.round(Math.min(requesterReward, bonusCap) * 100) / 100;
+    const senderReward = 0;
 
-    if (requesterReward <= 0 && senderReward <= 0) return empty;
+    if (requesterReward <= 0) return empty;
 
     const sym = cur === "GBP" ? "£" : cur === "EUR" ? "€" : cur === "USD" ? "$" : cur === "NGN" ? "₦" : `${cur} `;
-    const requesterText =
-      requesterReward > 0
-        ? `Request & Earn: You'll earn an extra ${sym}${requesterReward.toFixed(2)} bonus added to your payout once paid.`
-        : "";
-    const senderText =
-      senderReward > 0
-        ? `Payment discount: Pay this request and get ${sym}${senderReward.toFixed(2)} off your payment.`
-        : "";
+    const requesterText = `Request & Earn: You'll earn an extra ${sym}${requesterReward.toFixed(2)} bonus credited to your Receive Money wallet once paid.`;
+    const senderText = "";
 
     return {
       eligible: true,

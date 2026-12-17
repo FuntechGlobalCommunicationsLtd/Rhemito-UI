@@ -46,6 +46,7 @@ import {
 } from "@/lib/unifiedTransactions";
 import { useToast } from "@/hooks/use-toast";
 import { useRewards } from "@/hooks/use-rewards";
+import { receiveMoneyWalletBalanceFor } from "@/lib/rewards";
 import {
   BONUS_COPY,
   BonusBlockedNotice,
@@ -1075,7 +1076,20 @@ export default function Dashboard() {
       .reduce((sum, tx) => sum + Number(tx.sendAmount || 0), 0);
     return formatAccountAmount(totalSentMajor);
   }, [isDemoUser, sendMoneyQuery.data]);
-  const walletBalanceAmount = isDemoUser ? DEMO_GBP_WALLET_BALANCE : 0;
+  const [walletCurrency, setWalletCurrency] = useState<string>("GBP");
+  const walletCurrencies = useMemo(() => {
+    const base = ["GBP", "NGN"];
+    for (const b of rewards.data?.wallet.balances ?? []) {
+      const c = (b.currency || "").toUpperCase();
+      if (c && !base.includes(c) && receiveMoneyWalletBalanceFor(rewards.data?.wallet, c) > 0) {
+        base.push(c);
+      }
+    }
+    return base;
+  }, [rewards.data?.wallet]);
+  const walletBalanceAmount = isDemoUser
+    ? DEMO_GBP_WALLET_BALANCE
+    : receiveMoneyWalletBalanceFor(rewards.data?.wallet, walletCurrency);
   const collectionBalanceAmount = isDemoUser ? DEMO_GBP_COLLECTION_BALANCE : 0;
   const walletBalanceFormatted = formatAccountAmount(walletBalanceAmount);
   const collectionBalanceFormatted = formatAccountAmount(collectionBalanceAmount);
@@ -1359,12 +1373,14 @@ export default function Dashboard() {
                   onClick={(e) => e.stopPropagation()}
                   onKeyDown={(e) => e.stopPropagation()}
                 >
-                  <Select defaultValue="GBP">
+                  <Select value={walletCurrency} onValueChange={setWalletCurrency}>
                     <SelectTrigger className="h-7 w-[76px] rounded-full text-xs bg-white border border-[#d2d0ce] shadow-none font-medium text-[#323130] px-2.5">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="GBP">GBP</SelectItem>
+                      {walletCurrencies.map((c) => (
+                        <SelectItem key={c} value={c}>{c}</SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 </div>
