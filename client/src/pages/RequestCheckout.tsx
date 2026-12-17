@@ -1633,14 +1633,14 @@ export default function RequestCheckout() {
                       </div>
                     </div>
 
-                    <p
-                      className="text-xs text-amber-800 bg-amber-50/90 border border-amber-200/80 rounded-xl px-3 py-2 font-medium leading-relaxed"
-                      data-testid="payer-account-advisory"
-                    >
-                      {hasRequesterProvidedSenderAccount
-                        ? `You should pay from the same account as provided to us by the requester (${requesterProvidedSummary}); otherwise, the requester may have to manually pair the payment with the correct sender.`
-                        : "Please send only from this account. If you send from a separate account, we may not be able to match it instantly and your recipient may have to match it manually."}
-                    </p>
+                    {hasRequesterProvidedSenderAccount && (
+                      <p
+                        className="text-xs text-amber-800 bg-amber-50/90 border border-amber-200/80 rounded-xl px-3 py-2 font-medium leading-relaxed"
+                        data-testid="payer-account-advisory"
+                      >
+                        {`You should pay from the same account as provided to us by the requester (${requesterProvidedSummary}); otherwise, the requester may have to manually pair the payment with the correct sender.`}
+                      </p>
+                    )}
                   </div>
 
                   {/* SEND EXACT AMOUNT USING REFERENCE */}
