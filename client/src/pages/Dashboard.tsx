@@ -1811,7 +1811,7 @@ export default function Dashboard() {
               <div>
                 <div className="flex items-center justify-between gap-3 px-5 md:px-6 pt-5 pb-3">
                   <div className="flex items-center gap-2.5">
-                    <h2 className="font-display font-bold text-base md:text-lg text-[#605e5c] tracking-tight">
+                    <h2 className="font-display font-normal text-base md:text-lg text-blue-600 tracking-tight">
                       Recent transactions
                     </h2>
                   </div>
